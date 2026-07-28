@@ -43,7 +43,7 @@ from typing import List, Optional, Sequence, Tuple
 
 
 APP_NAME = "마크뷰"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 COLORS = {
     "top": "#112829",
@@ -1147,7 +1147,32 @@ class MarkviewApp:
         )
         if not filename:
             return
-        path = Path(filename)
+        self._load_path(Path(filename))
+
+    def open_documents(self, *filenames: str) -> None:
+        """Finder가 전달한 문서 파일을 현재 앱 창에서 엽니다.
+
+        앱이 실행 중이거나 종료된 상태에서 마크다운 파일을 더블클릭하면
+        macOS 문서 열기 이벤트가 이 메서드로 전달됩니다.
+        """
+
+        document_paths = [
+            Path(filename)
+            for filename in filenames
+            if filename and not filename.startswith("-psn_")
+        ]
+        if not document_paths:
+            return
+        if not self._confirm_replace():
+            return
+        self._load_path(document_paths[0])
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def _load_path(self, path: Path) -> None:
+        """지정한 UTF-8 문서를 읽어 편집기와 미리보기에 표시합니다."""
+
         try:
             content = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as error:
@@ -1287,7 +1312,15 @@ def main() -> int:
     if "--self-test" in sys.argv:
         return run_self_test()
     root = Tk()
-    MarkviewApp(root)
+    app = MarkviewApp(root)
+    root.createcommand("::tk::mac::OpenDocument", app.open_documents)
+    initial_documents = [
+        argument
+        for argument in sys.argv[1:]
+        if argument and not argument.startswith("-psn_")
+    ]
+    if initial_documents:
+        root.after(0, app.open_documents, *initial_documents)
     root.mainloop()
     return 0
 

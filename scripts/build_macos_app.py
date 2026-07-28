@@ -49,15 +49,37 @@ exec /usr/bin/python3 "$APP_DIR/Resources/markview.py" "$@"
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": "마크뷰",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "1.0.0",
-        "CFBundleVersion": "1",
+        "CFBundleShortVersionString": "1.0.1",
+        "CFBundleVersion": "2",
         "LSMinimumSystemVersion": "11.0",
         "NSHighResolutionCapable": True,
         "CFBundleDocumentTypes": [
             {
-                "CFBundleTypeExtensions": ["md", "markdown", "txt"],
+                "CFBundleTypeExtensions": ["md", "markdown"],
+                "LSItemContentTypes": ["net.daringfireball.markdown"],
                 "CFBundleTypeName": "Markdown Document",
                 "CFBundleTypeRole": "Editor",
+                "LSHandlerRank": "Owner",
+            },
+            {
+                "CFBundleTypeExtensions": ["txt"],
+                "LSItemContentTypes": ["public.plain-text"],
+                "CFBundleTypeName": "Plain Text Document",
+                "CFBundleTypeRole": "Editor",
+                "LSHandlerRank": "Alternate",
+            }
+        ],
+        "LSSupportsOpeningDocumentsInPlace": True,
+        "LSMultipleInstancesProhibited": True,
+        "UTExportedTypeDeclarations": [
+            {
+                "UTTypeConformsTo": ["public.plain-text"],
+                "UTTypeDescription": "Markdown Document",
+                "UTTypeIdentifier": "net.daringfireball.markdown",
+                "UTTypeTagSpecification": {
+                    "public.filename-extension": ["md", "markdown"],
+                    "public.mime-type": ["text/markdown"],
+                },
             }
         ],
     }
