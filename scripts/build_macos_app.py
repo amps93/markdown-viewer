@@ -6,18 +6,19 @@ from __future__ import annotations
 import os
 import plistlib
 import shutil
+import subprocess
 from pathlib import Path
 
 
 def build_app() -> Path:
-    """desktop/markview.py를 release/마크뷰.app 구조로 복사합니다.
+    """네이티브 SwiftUI 소스를 release/마크뷰.app으로 컴파일합니다.
 
     기존 release 앱 번들은 빌드 산출물로 간주해 교체하며, 아이콘 파일이
     준비된 경우 앱 리소스와 Info.plist에 자동으로 포함합니다.
     """
 
     root = Path(__file__).resolve().parent.parent
-    source = root / "desktop" / "markview.py"
+    source = root / "desktop" / "MarkviewApp.swift"
     icon = root / "desktop" / "assets" / "Markview.icns"
     bundle = root / "release" / "마크뷰.app"
     contents = bundle / "Contents"
@@ -29,16 +30,33 @@ def build_app() -> Path:
     macos.mkdir(parents=True)
     resources.mkdir(parents=True)
 
-    shutil.copy2(source, resources / "markview.py")
     if icon.exists():
         shutil.copy2(icon, resources / "Markview.icns")
 
-    launcher = """#!/bin/sh
-APP_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-exec /usr/bin/python3 "$APP_DIR/Resources/markview.py" "$@"
-"""
     launcher_path = macos / "Markview"
-    launcher_path.write_text(launcher, encoding="utf-8")
+    module_cache = Path("/tmp/markview-swift-module-cache")
+    module_cache.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "xcrun",
+            "swiftc",
+            "-parse-as-library",
+            "-enable-bare-slash-regex",
+            "-O",
+            "-target",
+            "arm64-apple-macos13.0",
+            "-module-cache-path",
+            str(module_cache),
+            str(source),
+            "-o",
+            str(launcher_path),
+            "-framework",
+            "SwiftUI",
+            "-framework",
+            "AppKit",
+        ],
+        check=True,
+    )
     os.chmod(launcher_path, 0o755)
 
     info = {
@@ -49,9 +67,9 @@ exec /usr/bin/python3 "$APP_DIR/Resources/markview.py" "$@"
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": "마크뷰",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "1.0.1",
-        "CFBundleVersion": "2",
-        "LSMinimumSystemVersion": "11.0",
+        "CFBundleShortVersionString": "2.1.0",
+        "CFBundleVersion": "5",
+        "LSMinimumSystemVersion": "13.0",
         "NSHighResolutionCapable": True,
         "CFBundleDocumentTypes": [
             {
@@ -89,6 +107,10 @@ exec /usr/bin/python3 "$APP_DIR/Resources/markview.py" "$@"
     with (contents / "Info.plist").open("wb") as plist_file:
         plistlib.dump(info, plist_file, sort_keys=False)
     (contents / "PkgInfo").write_text("APPL????", encoding="ascii")
+    subprocess.run(
+        ["codesign", "--force", "--deep", "--sign", "-", str(bundle)],
+        check=True,
+    )
     return bundle
 
 
