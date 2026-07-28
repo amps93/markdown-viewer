@@ -1,0 +1,1296 @@
+#!/usr/bin/env python3
+"""마크뷰 데스크톱 앱.
+
+macOS 기본 Python과 Tk를 사용해 인터넷 연결 없이 마크다운 문서를
+작성하고 미리 볼 수 있는 독립 실행형 편집기를 제공합니다.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import webbrowser
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from tkinter import (
+    BOTH,
+    BOTTOM,
+    END,
+    HORIZONTAL,
+    LEFT,
+    RIGHT,
+    TOP,
+    VERTICAL,
+    WORD,
+    Button,
+    Entry,
+    Event,
+    Frame,
+    Label,
+    Menu,
+    PanedWindow,
+    Scrollbar,
+    StringVar,
+    Text,
+    Tk,
+    filedialog,
+    font,
+    messagebox,
+)
+from typing import List, Optional, Sequence, Tuple
+
+
+APP_NAME = "마크뷰"
+APP_VERSION = "1.0.0"
+
+COLORS = {
+    "top": "#112829",
+    "editor": "#172f30",
+    "editor_alt": "#1b3839",
+    "editor_text": "#ccdad6",
+    "paper": "#f7f6f0",
+    "paper_alt": "#eeeee7",
+    "ink": "#183132",
+    "muted": "#6f7975",
+    "line": "#d8d8d0",
+    "coral": "#ff6947",
+    "coral_hover": "#ff7a5c",
+    "mint": "#27ad85",
+    "night": "#0f2425",
+    "night_alt": "#193334",
+    "night_text": "#b9c9c5",
+}
+
+SAMPLE_MARKDOWN = """# 생각을 쓰면, 문서가 됩니다.
+
+마크뷰는 **마크다운에만 집중**할 수 있는 조용한 데스크톱 앱입니다.
+왼쪽에 쓰는 순간, 오른쪽에서 완성된 문서를 확인하세요.
+
+> 좋은 문서는 생각을 방해하지 않는 공간에서 시작됩니다.
+
+## 오늘 할 일
+
+- [x] 마크뷰 열기
+- [x] 첫 문장 적기
+- [ ] 멋진 문서 완성하기
+
+## 자주 쓰는 문법
+
+| 문법 | 결과 |
+| --- | --- |
+| `**굵게**` | **굵게** |
+| `*기울임*` | *기울임* |
+| `~~취소선~~` | ~~취소선~~ |
+
+```python
+message = "Write beautifully."
+print(message)
+```
+
+---
+
+문서는 자동으로 임시 저장됩니다. Command+S로 파일에 저장할 수 있습니다.
+"""
+
+INLINE_PATTERN = re.compile(
+    r"(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|"
+    r"\[[^\]\n]+\]\([^\s)\n]+\)|\*[^*\n]+\*|_[^_\n]+_)"
+)
+
+
+@dataclass
+class Block:
+    """렌더링할 마크다운 블록 한 개를 표현합니다."""
+
+    kind: str
+    text: str
+    level: int = 0
+    meta: str = ""
+
+
+def is_table_divider(line: str) -> bool:
+    """표 헤더 아래의 대시 구분선인지 확인합니다.
+
+    파이프로 나눈 모든 셀이 세 개 이상의 대시와 선택적 콜론으로
+    구성되어 있으면 마크다운 표 구분선으로 판단합니다.
+    """
+
+    cells = line.strip().strip("|").split("|")
+    return bool(cells) and all(
+        re.fullmatch(r":?-{3,}:?", cell.strip()) for cell in cells
+    )
+
+
+def split_table_row(line: str) -> List[str]:
+    """마크다운 표 한 줄을 공백이 정리된 셀 목록으로 바꿉니다.
+
+    줄 앞뒤의 선택적 파이프를 제거한 다음 각 셀의 내용을 반환합니다.
+    """
+
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def parse_blocks(markdown: str) -> List[Block]:
+    """마크다운 원문을 미리보기용 블록 목록으로 분석합니다.
+
+    제목, 문단, 인용문, 목록, 체크박스, 표, 코드 블록과 구분선을
+    인식하며 결과는 Tk 텍스트 위젯에서 순서대로 렌더링할 수 있습니다.
+    """
+
+    lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    blocks: List[Block] = []
+    index = 0
+
+    while index < len(lines):
+        line = lines[index]
+        stripped = line.strip()
+
+        if not stripped:
+            index += 1
+            continue
+
+        fence_match = re.fullmatch(r"```([\w-]*)\s*", stripped)
+        if fence_match:
+            language = fence_match.group(1) or "text"
+            code_lines: List[str] = []
+            index += 1
+            while index < len(lines) and not re.fullmatch(
+                r"```\s*", lines[index].strip()
+            ):
+                code_lines.append(lines[index])
+                index += 1
+            if index < len(lines):
+                index += 1
+            blocks.append(Block("code", "\n".join(code_lines), meta=language))
+            continue
+
+        heading_match = re.match(r"^(#{1,6})\s+(.+)$", stripped)
+        if heading_match:
+            blocks.append(
+                Block(
+                    "heading",
+                    heading_match.group(2),
+                    level=len(heading_match.group(1)),
+                )
+            )
+            index += 1
+            continue
+
+        if re.fullmatch(r"(?:-{3,}|\*{3,}|_{3,})", stripped):
+            blocks.append(Block("rule", ""))
+            index += 1
+            continue
+
+        if (
+            "|" in line
+            and index + 1 < len(lines)
+            and is_table_divider(lines[index + 1])
+        ):
+            table_lines = [split_table_row(line)]
+            index += 2
+            while index < len(lines) and "|" in lines[index]:
+                table_lines.append(split_table_row(lines[index]))
+                index += 1
+            column_widths = [
+                max(
+                    len(row[column]) if column < len(row) else 0
+                    for row in table_lines
+                )
+                for column in range(max(len(row) for row in table_lines))
+            ]
+            formatted_rows = []
+            for row_index, row in enumerate(table_lines):
+                padded = [
+                    (row[column] if column < len(row) else "").ljust(width)
+                    for column, width in enumerate(column_widths)
+                ]
+                formatted_rows.append("  │  ".join(padded))
+                if row_index == 0:
+                    formatted_rows.append("──┼──".join("─" * width for width in column_widths))
+            blocks.append(Block("table", "\n".join(formatted_rows)))
+            continue
+
+        if re.match(r"^\s*>\s?", line):
+            quote_lines: List[str] = []
+            while index < len(lines) and re.match(r"^\s*>\s?", lines[index]):
+                quote_lines.append(re.sub(r"^\s*>\s?", "", lines[index]))
+                index += 1
+            blocks.append(Block("quote", "\n".join(quote_lines)))
+            continue
+
+        list_match = re.match(r"^\s*([-+*]|\d+[.)])\s+(.+)$", line)
+        if list_match:
+            ordered = list_match.group(1)[0].isdigit()
+            number = 1
+            while index < len(lines):
+                item_match = re.match(r"^\s*([-+*]|\d+[.)])\s+(.+)$", lines[index])
+                if not item_match:
+                    break
+                item_text = item_match.group(2)
+                task_match = re.match(r"^\[([ xX])\]\s+(.+)$", item_text)
+                if task_match:
+                    checked = task_match.group(1).lower() == "x"
+                    blocks.append(
+                        Block(
+                            "task",
+                            task_match.group(2),
+                            meta="checked" if checked else "unchecked",
+                        )
+                    )
+                else:
+                    prefix = f"{number}." if ordered else "•"
+                    blocks.append(Block("list", item_text, meta=prefix))
+                    number += 1
+                index += 1
+            continue
+
+        paragraph_lines = [stripped]
+        index += 1
+        while index < len(lines):
+            next_line = lines[index]
+            next_stripped = next_line.strip()
+            if not next_stripped:
+                break
+            if (
+                re.match(r"^(#{1,6})\s+", next_stripped)
+                or re.match(r"^```", next_stripped)
+                or re.match(r"^\s*(>|[-+*]\s+|\d+[.)]\s+)", next_line)
+                or re.fullmatch(r"(?:-{3,}|\*{3,}|_{3,})", next_stripped)
+            ):
+                break
+            if (
+                "|" in next_line
+                and index + 1 < len(lines)
+                and is_table_divider(lines[index + 1])
+            ):
+                break
+            paragraph_lines.append(next_stripped)
+            index += 1
+        blocks.append(Block("paragraph", "\n".join(paragraph_lines)))
+
+    return blocks
+
+
+def safe_link(url: str) -> Optional[str]:
+    """미리보기에서 열 수 있는 안전한 외부 링크만 반환합니다.
+
+    http, https, mailto 주소만 허용하며 그 외 스킴은 열지 않습니다.
+    """
+
+    if re.match(r"^(https?://|mailto:)", url, re.IGNORECASE):
+        return url
+    return None
+
+
+def document_stats(markdown: str) -> Tuple[int, int, int]:
+    """문서의 글자 수, 단어 수와 예상 읽기 시간을 계산합니다.
+
+    상태 표시줄에 간단한 문서 통계를 표시할 때 사용합니다.
+    """
+
+    characters = len(markdown)
+    words = len(markdown.split()) if markdown.strip() else 0
+    reading_minutes = max(1, (words + 249) // 250)
+    return characters, words, reading_minutes
+
+
+class MarkviewApp:
+    """마크다운 편집과 미리보기를 제공하는 데스크톱 앱입니다."""
+
+    def __init__(self, root: Tk) -> None:
+        """앱 상태와 화면 구성요소를 초기화합니다.
+
+        Tk 루트 창을 전달하면 메뉴, 도구 모음, 편집기와 미리보기를 만들고
+        이전 자동 저장 내용을 복원합니다.
+        """
+
+        self.root = root
+        self.current_file: Optional[Path] = None
+        self.dirty = False
+        self.preview_theme = "paper"
+        self.render_job: Optional[str] = None
+        self.autosave_job: Optional[str] = None
+        self.link_counter = 0
+        self.autosave_path = (
+            Path.home()
+            / "Library"
+            / "Application Support"
+            / "Markview"
+            / "session.json"
+        )
+        self.title_var = StringVar(value="나의 첫 마크다운")
+        self.save_state_var = StringVar(value="자동 저장됨")
+        self.stats_var = StringVar(value="0자  ·  0단어")
+        self.reading_var = StringVar(value="읽는 시간 약 1분")
+
+        self.root.title(f"{APP_NAME} — 마크다운 편집기")
+        self.root.geometry("1240x800")
+        self.root.minsize(900, 620)
+        self.root.configure(background=COLORS["top"])
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+
+        self._configure_fonts()
+        self._build_menu()
+        self._build_toolbar()
+        self._build_workspace()
+        self._bind_shortcuts()
+        self.title_var.trace("w", self._on_title_change)
+        self._restore_session()
+        self._schedule_render()
+
+    def _configure_fonts(self) -> None:
+        """앱에서 사용할 시스템 글꼴 묶음을 준비합니다.
+
+        macOS 기본 한글 글꼴과 고정폭 글꼴을 우선 사용하고 없는 경우
+        Tk가 적절한 시스템 글꼴로 대체합니다.
+        """
+
+        self.font_ui = font.Font(family="Apple SD Gothic Neo", size=12)
+        self.font_ui_small = font.Font(family="Apple SD Gothic Neo", size=10)
+        self.font_ui_bold = font.Font(
+            family="Apple SD Gothic Neo", size=12, weight="bold"
+        )
+        self.font_title = font.Font(
+            family="Apple SD Gothic Neo", size=26, weight="bold"
+        )
+        self.font_h2 = font.Font(
+            family="Apple SD Gothic Neo", size=19, weight="bold"
+        )
+        self.font_h3 = font.Font(
+            family="Apple SD Gothic Neo", size=15, weight="bold"
+        )
+        self.font_bold = font.Font(
+            family="Apple SD Gothic Neo", size=13, weight="bold"
+        )
+        self.font_italic = font.Font(
+            family="Apple SD Gothic Neo", size=13, slant="italic"
+        )
+        self.font_strike = font.Font(
+            family="Apple SD Gothic Neo", size=13, overstrike=True
+        )
+        self.font_body = font.Font(family="Apple SD Gothic Neo", size=13)
+        self.font_mono = font.Font(family="Menlo", size=12)
+        self.font_code = font.Font(family="Menlo", size=11)
+
+    def _build_menu(self) -> None:
+        """macOS 메뉴 막대에 파일과 보기 명령을 추가합니다.
+
+        새 문서, 열기, 저장, 테마 전환과 앱 종료를 메뉴에서도 실행할 수
+        있도록 표준 단축키와 함께 구성합니다.
+        """
+
+        menubar = Menu(self.root)
+        file_menu = Menu(menubar, tearoff=False)
+        file_menu.add_command(
+            label="새 문서",
+            command=self.new_document,
+            accelerator="⌘N",
+        )
+        file_menu.add_command(
+            label="열기…",
+            command=self.open_document,
+            accelerator="⌘O",
+        )
+        file_menu.add_separator()
+        file_menu.add_command(
+            label="저장",
+            command=self.save_document,
+            accelerator="⌘S",
+        )
+        file_menu.add_command(
+            label="다른 이름으로 저장…",
+            command=self.save_document_as,
+            accelerator="⇧⌘S",
+        )
+        file_menu.add_separator()
+        file_menu.add_command(label="종료", command=self.close, accelerator="⌘Q")
+        menubar.add_cascade(label="파일", menu=file_menu)
+
+        view_menu = Menu(menubar, tearoff=False)
+        view_menu.add_command(
+            label="미리보기 테마 전환",
+            command=self.toggle_preview_theme,
+            accelerator="⌘D",
+        )
+        view_menu.add_command(
+            label="편집기에 포커스",
+            command=self.focus_editor,
+            accelerator="⌘1",
+        )
+        menubar.add_cascade(label="보기", menu=view_menu)
+        self.root.configure(menu=menubar)
+
+    def _make_button(
+        self,
+        parent: Frame,
+        text: str,
+        command,
+        primary: bool = False,
+        width: Optional[int] = None,
+    ) -> Button:
+        """상단 도구 모음에 맞는 공통 버튼을 생성합니다.
+
+        부모 프레임, 표시 문구와 실행 함수를 전달하고 강조 버튼이 필요한
+        경우 primary를 참으로 설정합니다.
+        """
+
+        background = COLORS["coral"] if primary else COLORS["top"]
+        active = COLORS["coral_hover"] if primary else COLORS["editor_alt"]
+        return Button(
+            parent,
+            text=text,
+            command=command,
+            width=width,
+            padx=13,
+            pady=7,
+            background=background,
+            foreground="#ffffff",
+            activebackground=active,
+            activeforeground="#ffffff",
+            highlightbackground=background,
+            highlightthickness=0,
+            borderwidth=0,
+            relief="flat",
+            font=self.font_ui_bold,
+            cursor="pointinghand",
+        )
+
+    def _build_toolbar(self) -> None:
+        """브랜드, 문서 제목과 파일 작업 버튼이 있는 상단 바를 만듭니다.
+
+        문서 저장 상태와 현재 파일 작업을 한눈에 확인하고 실행할 수 있도록
+        창의 상단에 고정합니다.
+        """
+
+        toolbar = Frame(self.root, background=COLORS["top"], height=76)
+        toolbar.pack(side=TOP, fill="x")
+        toolbar.pack_propagate(False)
+
+        brand_area = Frame(toolbar, background=COLORS["top"])
+        brand_area.pack(side=LEFT, padx=(22, 14), fill="y")
+        Label(
+            brand_area,
+            text="M↘",
+            width=3,
+            background=COLORS["coral"],
+            foreground="#ffffff",
+            font=font.Font(family="Helvetica", size=16, weight="bold"),
+        ).pack(side=LEFT, pady=20)
+        Label(
+            brand_area,
+            text="마크뷰",
+            background=COLORS["top"],
+            foreground="#ffffff",
+            font=font.Font(
+                family="Apple SD Gothic Neo", size=17, weight="bold"
+            ),
+        ).pack(side=LEFT, padx=(10, 0))
+
+        actions = Frame(toolbar, background=COLORS["top"])
+        actions.pack(side=RIGHT, padx=18)
+        self._make_button(actions, "◐", self.toggle_preview_theme, width=2).pack(
+            side=LEFT, padx=4
+        )
+        self._make_button(actions, "새 문서", self.new_document).pack(
+            side=LEFT, padx=4
+        )
+        self._make_button(actions, "열기", self.open_document).pack(
+            side=LEFT, padx=4
+        )
+        self._make_button(
+            actions, "저장", self.save_document, primary=True
+        ).pack(side=LEFT, padx=4)
+
+        title_area = Frame(toolbar, background=COLORS["top"])
+        title_area.pack(expand=True, fill="both", padx=12)
+        title_entry = Entry(
+            title_area,
+            textvariable=self.title_var,
+            justify="center",
+            background=COLORS["top"],
+            foreground="#edf4f2",
+            insertbackground=COLORS["coral"],
+            highlightbackground=COLORS["top"],
+            highlightcolor=COLORS["coral"],
+            highlightthickness=1,
+            borderwidth=0,
+            relief="flat",
+            font=self.font_ui_bold,
+        )
+        title_entry.pack(pady=(15, 2), ipadx=8, ipady=4)
+        Label(
+            title_area,
+            textvariable=self.save_state_var,
+            background=COLORS["top"],
+            foreground="#8ca3a1",
+            font=self.font_ui_small,
+        ).pack()
+
+    def _build_workspace(self) -> None:
+        """좌우 분할 편집기와 미리보기 작업 공간을 만듭니다.
+
+        사용자가 경계선을 드래그해 두 영역의 폭을 원하는 대로 조절할 수
+        있도록 수평 PanedWindow를 사용합니다.
+        """
+
+        self.workspace = PanedWindow(
+            self.root,
+            orient=HORIZONTAL,
+            sashwidth=5,
+            sashrelief="flat",
+            background=COLORS["coral"],
+            borderwidth=0,
+            relief="flat",
+        )
+        self.workspace.pack(fill=BOTH, expand=True)
+        self._build_editor_pane()
+        self._build_preview_pane()
+
+    def _build_editor_pane(self) -> None:
+        """마크다운을 입력하는 왼쪽 편집 영역을 구성합니다.
+
+        고정폭 글꼴, 실행 취소, 세로·가로 스크롤과 문서 통계 표시를
+        제공하며 입력 변경 이벤트를 실시간 렌더링에 연결합니다.
+        """
+
+        pane = Frame(self.workspace, background=COLORS["editor"])
+        self.workspace.add(pane, minsize=340, stretch="always")
+
+        header = Frame(pane, background=COLORS["editor"], height=64)
+        header.pack(side=TOP, fill="x")
+        header.pack_propagate(False)
+        label_group = Frame(header, background=COLORS["editor"])
+        label_group.pack(side=LEFT, padx=28, pady=11)
+        Label(
+            label_group,
+            text="MARKDOWN",
+            background=COLORS["editor"],
+            foreground="#6f8e8a",
+            font=font.Font(family="Menlo", size=8, weight="bold"),
+        ).pack(anchor="w")
+        Label(
+            label_group,
+            text="작성",
+            background=COLORS["editor"],
+            foreground="#f4f7f4",
+            font=self.font_ui_bold,
+        ).pack(anchor="w", pady=(3, 0))
+
+        editor_frame = Frame(pane, background=COLORS["editor"])
+        editor_frame.pack(fill=BOTH, expand=True)
+        editor_scroll = Scrollbar(editor_frame, orient=VERTICAL)
+        editor_xscroll = Scrollbar(editor_frame, orient=HORIZONTAL)
+        self.editor = Text(
+            editor_frame,
+            wrap="none",
+            undo=True,
+            maxundo=-1,
+            autoseparators=True,
+            background=COLORS["editor"],
+            foreground=COLORS["editor_text"],
+            insertbackground=COLORS["coral"],
+            selectbackground="#764d43",
+            borderwidth=0,
+            relief="flat",
+            highlightthickness=0,
+            padx=34,
+            pady=28,
+            font=self.font_mono,
+            spacing1=2,
+            spacing3=2,
+            yscrollcommand=editor_scroll.set,
+            xscrollcommand=editor_xscroll.set,
+            tabs=("2c",),
+        )
+        editor_scroll.configure(command=self.editor.yview)
+        editor_xscroll.configure(command=self.editor.xview)
+        editor_scroll.pack(side=RIGHT, fill="y")
+        editor_xscroll.pack(side=BOTTOM, fill="x")
+        self.editor.pack(side=LEFT, fill=BOTH, expand=True)
+        self.editor.bind("<<Modified>>", self._on_editor_modified)
+        self.editor.bind("<Tab>", self._insert_spaces)
+
+        footer = Frame(pane, background=COLORS["editor_alt"], height=38)
+        footer.pack(side=BOTTOM, fill="x")
+        footer.pack_propagate(False)
+        Label(
+            footer,
+            text="●  Markdown",
+            background=COLORS["editor_alt"],
+            foreground=COLORS["mint"],
+            font=self.font_ui_small,
+        ).pack(side=LEFT, padx=24)
+        Label(
+            footer,
+            textvariable=self.stats_var,
+            background=COLORS["editor_alt"],
+            foreground="#678481",
+            font=self.font_ui_small,
+        ).pack(side=RIGHT, padx=24)
+
+    def _build_preview_pane(self) -> None:
+        """변환된 문서를 보여주는 오른쪽 미리보기 영역을 구성합니다.
+
+        제목, 본문, 인용문, 코드, 표와 인라인 서식을 읽기 좋은 문서
+        스타일로 표시하고 읽기 시간을 하단에 보여줍니다.
+        """
+
+        pane = Frame(self.workspace, background=COLORS["paper"])
+        self.preview_pane = pane
+        self.workspace.add(pane, minsize=340, stretch="always")
+
+        self.preview_header = Frame(
+            pane, background=COLORS["paper"], height=64
+        )
+        self.preview_header.pack(side=TOP, fill="x")
+        self.preview_header.pack_propagate(False)
+        label_group = Frame(self.preview_header, background=COLORS["paper"])
+        self.preview_label_group = label_group
+        label_group.pack(side=LEFT, padx=28, pady=11)
+        self.preview_eyebrow = Label(
+            label_group,
+            text="PREVIEW",
+            background=COLORS["paper"],
+            foreground="#a09e93",
+            font=font.Font(family="Menlo", size=8, weight="bold"),
+        )
+        self.preview_eyebrow.pack(anchor="w")
+        self.preview_title = Label(
+            label_group,
+            text="미리보기",
+            background=COLORS["paper"],
+            foreground=COLORS["ink"],
+            font=self.font_ui_bold,
+        )
+        self.preview_title.pack(anchor="w", pady=(3, 0))
+        self.live_label = Label(
+            self.preview_header,
+            text="●  실시간",
+            background=COLORS["paper"],
+            foreground=COLORS["mint"],
+            font=self.font_ui_small,
+        )
+        self.live_label.pack(side=RIGHT, padx=28)
+
+        preview_frame = Frame(pane, background=COLORS["paper"])
+        self.preview_frame = preview_frame
+        preview_frame.pack(fill=BOTH, expand=True)
+        preview_scroll = Scrollbar(preview_frame, orient=VERTICAL)
+        self.preview = Text(
+            preview_frame,
+            wrap=WORD,
+            state="disabled",
+            background=COLORS["paper"],
+            foreground=COLORS["ink"],
+            borderwidth=0,
+            relief="flat",
+            highlightthickness=0,
+            padx=58,
+            pady=45,
+            font=self.font_body,
+            spacing1=2,
+            spacing3=8,
+            cursor="arrow",
+            yscrollcommand=preview_scroll.set,
+        )
+        preview_scroll.configure(command=self.preview.yview)
+        preview_scroll.pack(side=RIGHT, fill="y")
+        self.preview.pack(side=LEFT, fill=BOTH, expand=True)
+
+        self.preview_footer = Frame(
+            pane, background=COLORS["paper_alt"], height=38
+        )
+        self.preview_footer.pack(side=BOTTOM, fill="x")
+        self.preview_footer.pack_propagate(False)
+        self.reading_label = Label(
+            self.preview_footer,
+            textvariable=self.reading_var,
+            background=COLORS["paper_alt"],
+            foreground="#8e8d85",
+            font=self.font_ui_small,
+        )
+        self.reading_label.pack(side=LEFT, padx=24)
+        self.instant_label = Label(
+            self.preview_footer,
+            text="마지막 변경이 바로 반영됩니다",
+            background=COLORS["paper_alt"],
+            foreground="#8e8d85",
+            font=self.font_ui_small,
+        )
+        self.instant_label.pack(side=RIGHT, padx=24)
+        self._configure_preview_tags()
+
+    def _configure_preview_tags(self) -> None:
+        """현재 미리보기 테마에 맞춰 텍스트 서식 태그를 설정합니다.
+
+        종이색과 야간색 테마 전환 시 제목, 본문, 코드와 인용문 색상을
+        한 번에 갱신합니다.
+        """
+
+        night = self.preview_theme == "night"
+        body = COLORS["night_text"] if night else "#293d3d"
+        heading = "#edf4f1" if night else COLORS["ink"]
+        muted = "#8da4a1" if night else "#526763"
+        code_bg = COLORS["night_alt"] if night else "#132c2d"
+        inline_bg = "#274142" if night else "#ebeae3"
+
+        self.preview.tag_configure(
+            "body", font=self.font_body, foreground=body, spacing3=10
+        )
+        self.preview.tag_configure(
+            "h1",
+            font=self.font_title,
+            foreground=heading,
+            spacing1=8,
+            spacing3=22,
+        )
+        self.preview.tag_configure(
+            "h2",
+            font=self.font_h2,
+            foreground=heading,
+            spacing1=20,
+            spacing3=13,
+        )
+        self.preview.tag_configure(
+            "h3",
+            font=self.font_h3,
+            foreground=heading,
+            spacing1=14,
+            spacing3=10,
+        )
+        self.preview.tag_configure("strong", font=self.font_bold, foreground=heading)
+        self.preview.tag_configure("em", font=self.font_italic, foreground=muted)
+        self.preview.tag_configure("strike", font=self.font_strike, foreground=muted)
+        self.preview.tag_configure(
+            "inline_code",
+            font=self.font_code,
+            foreground=COLORS["coral"],
+            background=inline_bg,
+        )
+        self.preview.tag_configure(
+            "quote",
+            font=self.font_italic,
+            foreground=muted,
+            background=COLORS["night_alt"] if night else COLORS["paper_alt"],
+            lmargin1=20,
+            lmargin2=20,
+            rmargin=20,
+            spacing1=10,
+            spacing3=10,
+        )
+        self.preview.tag_configure(
+            "code",
+            font=self.font_code,
+            foreground="#d9e6e2",
+            background=code_bg,
+            lmargin1=18,
+            lmargin2=18,
+            rmargin=18,
+            spacing1=12,
+            spacing3=12,
+        )
+        self.preview.tag_configure(
+            "code_label",
+            font=self.font_ui_small,
+            foreground="#77908d",
+            background=code_bg,
+            lmargin1=18,
+            lmargin2=18,
+            rmargin=18,
+            spacing1=8,
+        )
+        self.preview.tag_configure(
+            "list", font=self.font_body, foreground=body, lmargin1=14, lmargin2=34
+        )
+        self.preview.tag_configure(
+            "task_done",
+            font=self.font_body,
+            foreground=body,
+            lmargin1=14,
+            lmargin2=38,
+        )
+        self.preview.tag_configure(
+            "task_open",
+            font=self.font_body,
+            foreground=body,
+            lmargin1=14,
+            lmargin2=38,
+        )
+        self.preview.tag_configure(
+            "table",
+            font=self.font_code,
+            foreground=body,
+            background=COLORS["night_alt"] if night else COLORS["paper_alt"],
+            lmargin1=14,
+            lmargin2=14,
+            rmargin=14,
+            spacing1=8,
+            spacing3=8,
+        )
+        self.preview.tag_configure(
+            "rule", font=self.font_body, foreground=COLORS["line"], justify="center"
+        )
+
+    def _bind_shortcuts(self) -> None:
+        """편집 작업에 필요한 키보드 단축키를 창 전체에 연결합니다.
+
+        macOS Command 키를 기준으로 새 문서, 열기, 저장, 테마 전환과
+        편집기 포커스를 빠르게 실행할 수 있습니다.
+        """
+
+        self.root.bind_all("<Command-n>", self._shortcut_new)
+        self.root.bind_all("<Command-o>", self._shortcut_open)
+        self.root.bind_all("<Command-s>", self._shortcut_save)
+        self.root.bind_all("<Command-Shift-S>", self._shortcut_save_as)
+        self.root.bind_all("<Command-d>", self._shortcut_theme)
+        self.root.bind_all("<Command-Key-1>", self._shortcut_focus)
+
+    def _shortcut_new(self, _event: Event) -> str:
+        """Command+N 입력을 새 문서 명령으로 전달합니다."""
+
+        self.new_document()
+        return "break"
+
+    def _shortcut_open(self, _event: Event) -> str:
+        """Command+O 입력을 파일 열기 명령으로 전달합니다."""
+
+        self.open_document()
+        return "break"
+
+    def _shortcut_save(self, _event: Event) -> str:
+        """Command+S 입력을 현재 문서 저장 명령으로 전달합니다."""
+
+        self.save_document()
+        return "break"
+
+    def _shortcut_save_as(self, _event: Event) -> str:
+        """Command+Shift+S 입력을 다른 이름 저장 명령으로 전달합니다."""
+
+        self.save_document_as()
+        return "break"
+
+    def _shortcut_theme(self, _event: Event) -> str:
+        """Command+D 입력을 미리보기 테마 전환으로 전달합니다."""
+
+        self.toggle_preview_theme()
+        return "break"
+
+    def _shortcut_focus(self, _event: Event) -> str:
+        """Command+1 입력을 편집기 포커스 명령으로 전달합니다."""
+
+        self.focus_editor()
+        return "break"
+
+    def _insert_spaces(self, _event: Event) -> str:
+        """편집기에서 Tab 키를 공백 두 칸으로 입력합니다."""
+
+        self.editor.insert("insert", "  ")
+        return "break"
+
+    def _on_title_change(self, *_args) -> None:
+        """문서 제목 변경을 감지해 저장 대기 상태로 표시합니다."""
+
+        self.dirty = True
+        self.save_state_var.set("저장 중…")
+        self._schedule_autosave()
+
+    def _on_editor_modified(self, _event: Event) -> None:
+        """본문 변경을 감지해 렌더링과 자동 저장을 예약합니다."""
+
+        if not self.editor.edit_modified():
+            return
+        self.editor.edit_modified(False)
+        self.dirty = True
+        self.save_state_var.set("저장 중…")
+        self._schedule_render()
+        self._schedule_autosave()
+
+    def _schedule_render(self) -> None:
+        """연속 입력이 끝난 뒤 미리보기를 갱신하도록 예약합니다.
+
+        빠르게 타이핑할 때 매 키 입력마다 무거운 작업을 반복하지 않도록
+        기존 예약을 취소하고 120밀리초 뒤에 한 번 렌더링합니다.
+        """
+
+        if self.render_job is not None:
+            self.root.after_cancel(self.render_job)
+        self.render_job = self.root.after(120, self.render_preview)
+
+    def _schedule_autosave(self) -> None:
+        """마지막 변경 뒤 자동 저장 세션 기록을 예약합니다."""
+
+        if self.autosave_job is not None:
+            self.root.after_cancel(self.autosave_job)
+        self.autosave_job = self.root.after(650, self._write_session)
+
+    def _insert_inline(
+        self, text: str, base_tags: Sequence[str] = ("body",)
+    ) -> None:
+        """문장 안의 강조, 코드와 링크를 서식 태그와 함께 삽입합니다.
+
+        블록 태그 목록을 전달하면 제목이나 목록 안에서도 인라인 문법을
+        그대로 조합해 표시할 수 있습니다.
+        """
+
+        cursor = 0
+        for match in INLINE_PATTERN.finditer(text):
+            if match.start() > cursor:
+                self.preview.insert(END, text[cursor : match.start()], tuple(base_tags))
+            token = match.group(0)
+            tags = list(base_tags)
+            display = token
+
+            if token.startswith("`"):
+                display = token[1:-1]
+                tags.append("inline_code")
+            elif token.startswith("**"):
+                display = token[2:-2]
+                tags.append("strong")
+            elif token.startswith("~~"):
+                display = token[2:-2]
+                tags.append("strike")
+            elif token.startswith("["):
+                link_match = re.fullmatch(r"\[([^\]]+)\]\(([^)]+)\)", token)
+                if link_match:
+                    display = link_match.group(1)
+                    url = safe_link(link_match.group(2))
+                    if url:
+                        self.link_counter += 1
+                        link_tag = f"link_{self.link_counter}"
+                        self.preview.tag_configure(
+                            link_tag,
+                            foreground=COLORS["coral"],
+                            underline=True,
+                        )
+                        self.preview.tag_bind(
+                            link_tag,
+                            "<Button-1>",
+                            partial(self._open_link_event, url),
+                        )
+                        self.preview.tag_bind(
+                            link_tag,
+                            "<Enter>",
+                            self._show_link_cursor,
+                        )
+                        self.preview.tag_bind(
+                            link_tag,
+                            "<Leave>",
+                            self._hide_link_cursor,
+                        )
+                        tags.append(link_tag)
+            elif token.startswith("*") or token.startswith("_"):
+                display = token[1:-1]
+                tags.append("em")
+
+            self.preview.insert(END, display, tuple(tags))
+            cursor = match.end()
+
+        if cursor < len(text):
+            self.preview.insert(END, text[cursor:], tuple(base_tags))
+
+    def _open_link_event(self, url: str, _event: Event) -> None:
+        """미리보기 링크를 사용자의 기본 브라우저에서 엽니다."""
+
+        webbrowser.open(url)
+
+    def _show_link_cursor(self, _event: Event) -> None:
+        """링크 위에 포인터가 있을 때 클릭 가능한 커서를 표시합니다."""
+
+        self.preview.configure(cursor="pointinghand")
+
+    def _hide_link_cursor(self, _event: Event) -> None:
+        """링크에서 포인터가 벗어나면 기본 미리보기 커서로 되돌립니다."""
+
+        self.preview.configure(cursor="arrow")
+
+    def render_preview(self) -> None:
+        """현재 편집기 내용을 분석해 오른쪽 문서 미리보기를 다시 그립니다.
+
+        렌더링 후 글자·단어 수와 예상 읽기 시간도 함께 갱신합니다.
+        """
+
+        self.render_job = None
+        markdown = self.editor.get("1.0", "end-1c")
+        blocks = parse_blocks(markdown)
+        self.link_counter = 0
+        self.preview.configure(state="normal")
+        self.preview.delete("1.0", END)
+
+        for block in blocks:
+            if block.kind == "heading":
+                heading_tag = "h1" if block.level == 1 else "h2" if block.level == 2 else "h3"
+                self._insert_inline(block.text, (heading_tag,))
+                self.preview.insert(END, "\n", (heading_tag,))
+            elif block.kind == "paragraph":
+                self._insert_inline(block.text, ("body",))
+                self.preview.insert(END, "\n\n", ("body",))
+            elif block.kind == "quote":
+                self._insert_inline(f"  {block.text}  ", ("quote",))
+                self.preview.insert(END, "\n\n", ("quote",))
+            elif block.kind == "code":
+                self.preview.insert(END, f"  {block.meta.upper()}\n", ("code_label",))
+                self.preview.insert(END, f"  {block.text}\n  ", ("code",))
+                self.preview.insert(END, "\n\n", ("code",))
+            elif block.kind == "list":
+                self.preview.insert(END, f"{block.meta}  ", ("list",))
+                self._insert_inline(block.text, ("list",))
+                self.preview.insert(END, "\n", ("list",))
+            elif block.kind == "task":
+                marker = "✓" if block.meta == "checked" else "□"
+                tag = "task_done" if block.meta == "checked" else "task_open"
+                self.preview.insert(END, f"{marker}  ", (tag,))
+                self._insert_inline(block.text, (tag,))
+                self.preview.insert(END, "\n", (tag,))
+            elif block.kind == "table":
+                self.preview.insert(END, f"{block.text}\n", ("table",))
+                self.preview.insert(END, "\n", ("body",))
+            elif block.kind == "rule":
+                self.preview.insert(END, "━━━━━━━━━━━━━━━━━━━━\n\n", ("rule",))
+
+        self.preview.configure(state="disabled")
+        characters, words, reading_minutes = document_stats(markdown)
+        self.stats_var.set(f"{characters:,}자  ·  {words:,}단어")
+        self.reading_var.set(f"읽는 시간 약 {reading_minutes}분")
+
+    def _write_session(self) -> None:
+        """현재 문서를 앱의 자동 저장 세션 파일에 기록합니다.
+
+        원본 파일을 덮어쓰지 않고 복구용 세션만 저장하므로 저장하지 않은
+        상태에서 앱을 종료해도 다음 실행 때 내용을 되살릴 수 있습니다.
+        """
+
+        self.autosave_job = None
+        payload = {
+            "title": self.title_var.get(),
+            "markdown": self.editor.get("1.0", "end-1c"),
+            "file": str(self.current_file) if self.current_file else None,
+            "theme": self.preview_theme,
+        }
+        try:
+            self.autosave_path.parent.mkdir(parents=True, exist_ok=True)
+            self.autosave_path.write_text(
+                json.dumps(payload, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            self.save_state_var.set("✓ 자동 저장됨")
+        except OSError:
+            self.save_state_var.set("자동 저장 실패")
+
+    def _restore_session(self) -> None:
+        """이전 실행에서 자동 저장한 문서와 화면 설정을 복원합니다."""
+
+        markdown = SAMPLE_MARKDOWN
+        try:
+            if self.autosave_path.exists():
+                payload = json.loads(self.autosave_path.read_text(encoding="utf-8"))
+                markdown = payload.get("markdown") or SAMPLE_MARKDOWN
+                self.title_var.set(payload.get("title") or "나의 첫 마크다운")
+                stored_file = payload.get("file")
+                self.current_file = Path(stored_file) if stored_file else None
+                if payload.get("theme") == "night":
+                    self.preview_theme = "night"
+                    self._apply_preview_theme()
+        except (OSError, ValueError, TypeError):
+            markdown = SAMPLE_MARKDOWN
+
+        self.editor.delete("1.0", END)
+        self.editor.insert("1.0", markdown)
+        self.editor.edit_modified(False)
+        self.dirty = False
+        self.save_state_var.set("✓ 자동 저장됨")
+
+    def _confirm_replace(self) -> bool:
+        """변경 중인 문서를 교체해도 되는지 사용자에게 확인합니다.
+
+        자동 저장 사실을 안내하며 새 문서나 다른 파일을 열기 전에
+        현재 화면을 교체할지 묻습니다.
+        """
+
+        if not self.dirty:
+            return True
+        return messagebox.askyesno(
+            "현재 문서 바꾸기",
+            "저장하지 않은 변경 내용은 자동 복구용으로 보관되어 있습니다.\n"
+            "현재 문서를 바꿀까요?",
+            parent=self.root,
+        )
+
+    def new_document(self) -> None:
+        """빈 마크다운 문서를 새로 시작합니다."""
+
+        if not self._confirm_replace():
+            return
+        self.current_file = None
+        self.title_var.set("제목 없는 문서")
+        self.editor.delete("1.0", END)
+        self.editor.edit_modified(False)
+        self.dirty = False
+        self.save_state_var.set("새 문서")
+        self._schedule_render()
+        self.focus_editor()
+
+    def open_document(self) -> None:
+        """파일 선택 창에서 마크다운 또는 텍스트 문서를 불러옵니다."""
+
+        if not self._confirm_replace():
+            return
+        filename = filedialog.askopenfilename(
+            parent=self.root,
+            title="마크다운 문서 열기",
+            filetypes=[
+                ("마크다운 문서", "*.md *.markdown"),
+                ("텍스트 문서", "*.txt"),
+                ("모든 파일", "*.*"),
+            ],
+        )
+        if not filename:
+            return
+        path = Path(filename)
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            messagebox.showerror(
+                "문서를 열 수 없습니다",
+                f"UTF-8 문서를 읽는 중 문제가 생겼습니다.\n{error}",
+                parent=self.root,
+            )
+            return
+
+        self.current_file = path
+        self.title_var.set(path.stem)
+        self.editor.delete("1.0", END)
+        self.editor.insert("1.0", content)
+        self.editor.edit_modified(False)
+        self.dirty = False
+        self.save_state_var.set("✓ 불러옴")
+        self._schedule_render()
+        self._schedule_autosave()
+
+    def save_document(self) -> None:
+        """현재 문서를 연결된 파일에 저장합니다.
+
+        아직 파일 경로가 정해지지 않은 새 문서는 다른 이름으로 저장 창을
+        열어 사용자가 위치와 이름을 선택하게 합니다.
+        """
+
+        if self.current_file is None:
+            self.save_document_as()
+            return
+        self._save_to_path(self.current_file)
+
+    def save_document_as(self) -> None:
+        """현재 문서를 사용자가 선택한 새 경로에 저장합니다."""
+
+        suggested = re.sub(r'[\\/:*?"<>|]', "", self.title_var.get()).strip()
+        filename = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="마크다운 문서 저장",
+            defaultextension=".md",
+            initialfile=f"{suggested or '새-문서'}.md",
+            filetypes=[
+                ("마크다운 문서", "*.md"),
+                ("텍스트 문서", "*.txt"),
+            ],
+        )
+        if not filename:
+            return
+        self.current_file = Path(filename)
+        self.title_var.set(self.current_file.stem)
+        self._save_to_path(self.current_file)
+
+    def _save_to_path(self, path: Path) -> None:
+        """현재 편집기 내용을 지정한 UTF-8 파일에 기록합니다."""
+
+        try:
+            path.write_text(self.editor.get("1.0", "end-1c"), encoding="utf-8")
+        except OSError as error:
+            messagebox.showerror(
+                "문서를 저장할 수 없습니다",
+                f"파일을 저장하는 중 문제가 생겼습니다.\n{error}",
+                parent=self.root,
+            )
+            return
+        self.dirty = False
+        self.save_state_var.set("✓ 파일에 저장됨")
+        self._schedule_autosave()
+
+    def toggle_preview_theme(self) -> None:
+        """미리보기를 종이색과 야간색 테마 사이에서 전환합니다."""
+
+        self.preview_theme = "night" if self.preview_theme == "paper" else "paper"
+        self._apply_preview_theme()
+        self._schedule_autosave()
+
+    def _apply_preview_theme(self) -> None:
+        """현재 테마 색상을 미리보기의 모든 화면 요소에 적용합니다."""
+
+        night = self.preview_theme == "night"
+        background = COLORS["night"] if night else COLORS["paper"]
+        alternate = COLORS["night_alt"] if night else COLORS["paper_alt"]
+        heading = "#edf4f1" if night else COLORS["ink"]
+        muted = "#718a87" if night else "#8e8d85"
+
+        self.preview_pane.configure(background=background)
+        self.preview_header.configure(background=background)
+        self.preview_label_group.configure(background=background)
+        self.preview_eyebrow.configure(background=background)
+        self.preview_title.configure(background=background, foreground=heading)
+        self.live_label.configure(background=background)
+        self.preview_frame.configure(background=background)
+        self.preview.configure(background=background)
+        self.preview_footer.configure(background=alternate)
+        self.reading_label.configure(background=alternate, foreground=muted)
+        self.instant_label.configure(background=alternate, foreground=muted)
+        self._configure_preview_tags()
+        self._schedule_render()
+
+    def focus_editor(self) -> None:
+        """키보드 포커스를 편집기 본문으로 이동합니다."""
+
+        self.editor.focus_set()
+
+    def close(self) -> None:
+        """자동 저장을 완료한 뒤 앱 창을 안전하게 닫습니다."""
+
+        if self.render_job is not None:
+            self.root.after_cancel(self.render_job)
+        if self.autosave_job is not None:
+            self.root.after_cancel(self.autosave_job)
+        self._write_session()
+        self.root.destroy()
+
+
+def run_self_test() -> int:
+    """GUI를 열지 않고 핵심 마크다운 분석 기능을 점검합니다.
+
+    앱 패키징이나 자동 검사에서 제목, 표, 체크박스, 코드 블록과 통계가
+    정상 동작하는지 빠르게 확인할 때 사용합니다.
+    """
+
+    blocks = parse_blocks(SAMPLE_MARKDOWN)
+    kinds = {block.kind for block in blocks}
+    required = {"heading", "paragraph", "quote", "task", "table", "code", "rule"}
+    assert required.issubset(kinds), f"빠진 블록 종류: {required - kinds}"
+    assert safe_link("https://example.com") == "https://example.com"
+    assert safe_link("javascript:alert(1)") is None
+    characters, words, minutes = document_stats("# 테스트\n\n문서")
+    assert characters > 0 and words == 3 and minutes == 1
+    print(f"{APP_NAME} {APP_VERSION} 자체 검사 통과")
+    return 0
+
+
+def main() -> int:
+    """명령행 인자를 확인하고 마크뷰 앱 또는 자체 검사를 실행합니다."""
+
+    if "--self-test" in sys.argv:
+        return run_self_test()
+    root = Tk()
+    MarkviewApp(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
