@@ -828,7 +828,10 @@ struct MarkviewWorkspace: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    ForEach(parseMarkdownBlocks(store.text)) { block in
+                    ForEach(
+                        Array(parseMarkdownBlocks(store.text).enumerated()),
+                        id: \.offset
+                    ) { _, block in
                         PreviewBlock(block: block, night: nightPreview)
                     }
                 }
