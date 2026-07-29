@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""마크뷰 데스크톱 앱.
+"""마크뷰 Windows 데스크톱 앱.
 
-macOS 기본 Python과 Tk를 사용해 인터넷 연결 없이 마크다운 문서를
+Windows용 Python과 Tk를 사용해 인터넷 연결 없이 마크다운 문서를
 작성하고 미리 볼 수 있는 독립 실행형 편집기를 제공합니다.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import webbrowser
@@ -43,7 +44,7 @@ from typing import List, Optional, Sequence, Tuple
 
 
 APP_NAME = "마크뷰"
-APP_VERSION = "1.0.1"
+APP_VERSION = "2.2.0"
 
 COLORS = {
     "top": "#112829",
@@ -91,7 +92,7 @@ print(message)
 
 ---
 
-문서는 자동으로 임시 저장됩니다. Command+S로 파일에 저장할 수 있습니다.
+문서는 자동으로 임시 저장됩니다. Ctrl+S로 파일에 저장할 수 있습니다.
 """
 
 INLINE_PATTERN = re.compile(
@@ -296,6 +297,38 @@ def document_stats(markdown: str) -> Tuple[int, int, int]:
     return characters, words, reading_minutes
 
 
+def resource_path(relative_path: str) -> Path:
+    """개발 실행과 PyInstaller 실행에서 공통으로 리소스 경로를 찾습니다.
+
+    단일 실행 파일에서는 PyInstaller 임시 폴더를, 소스 실행에서는
+    Windows 앱 소스 폴더를 기준으로 아이콘 같은 리소스를 반환합니다.
+    """
+
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    base = Path(bundle_root) if bundle_root else Path(__file__).resolve().parent
+    return base / relative_path
+
+
+def enable_windows_dpi_awareness() -> None:
+    """고해상도 Windows 화면에서 Tk 인터페이스가 흐려지지 않게 설정합니다.
+
+    최신 API를 먼저 사용하고 지원되지 않는 Windows에서는 이전 API로
+    대체하며, 다른 운영체제에서 자체 검사를 실행할 때는 아무것도 하지 않습니다.
+    """
+
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            pass
+
+
 class MarkviewApp:
     """마크다운 편집과 미리보기를 제공하는 데스크톱 앱입니다."""
 
@@ -310,16 +343,17 @@ class MarkviewApp:
         self.current_file: Optional[Path] = None
         self.dirty = False
         self.preview_theme = "paper"
+        self.preview_only = False
         self.render_job: Optional[str] = None
         self.autosave_job: Optional[str] = None
         self.link_counter = 0
-        self.autosave_path = (
-            Path.home()
-            / "Library"
-            / "Application Support"
-            / "Markview"
-            / "session.json"
+        appdata = Path(
+            os.environ.get(
+                "APPDATA",
+                str(Path.home() / "AppData" / "Roaming"),
+            )
         )
+        self.autosave_path = appdata / "Markview" / "session.json"
         self.title_var = StringVar(value="나의 첫 마크다운")
         self.save_state_var = StringVar(value="자동 저장됨")
         self.stats_var = StringVar(value="0자  ·  0단어")
@@ -331,6 +365,7 @@ class MarkviewApp:
         self.root.configure(background=COLORS["top"])
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
+        self._configure_window_icon()
         self._configure_fonts()
         self._build_menu()
         self._build_toolbar()
@@ -340,42 +375,57 @@ class MarkviewApp:
         self._restore_session()
         self._schedule_render()
 
+    def _configure_window_icon(self) -> None:
+        """창과 작업 표시줄에 Windows용 마크뷰 아이콘을 적용합니다.
+
+        개발 환경에 아이콘이 없거나 Tk가 형식을 읽지 못해도 앱 실행은
+        계속되도록 오류를 무시합니다.
+        """
+
+        icon_path = resource_path("assets/Markview.ico")
+        if not icon_path.exists():
+            return
+        try:
+            self.root.iconbitmap(default=str(icon_path))
+        except Exception:
+            pass
+
     def _configure_fonts(self) -> None:
         """앱에서 사용할 시스템 글꼴 묶음을 준비합니다.
 
-        macOS 기본 한글 글꼴과 고정폭 글꼴을 우선 사용하고 없는 경우
+        Windows 기본 한글 글꼴과 고정폭 글꼴을 우선 사용하고 없는 경우
         Tk가 적절한 시스템 글꼴로 대체합니다.
         """
 
-        self.font_ui = font.Font(family="Apple SD Gothic Neo", size=12)
-        self.font_ui_small = font.Font(family="Apple SD Gothic Neo", size=10)
+        self.font_ui = font.Font(family="Malgun Gothic", size=11)
+        self.font_ui_small = font.Font(family="Malgun Gothic", size=9)
         self.font_ui_bold = font.Font(
-            family="Apple SD Gothic Neo", size=12, weight="bold"
+            family="Malgun Gothic", size=11, weight="bold"
         )
         self.font_title = font.Font(
-            family="Apple SD Gothic Neo", size=26, weight="bold"
+            family="Malgun Gothic", size=25, weight="bold"
         )
         self.font_h2 = font.Font(
-            family="Apple SD Gothic Neo", size=19, weight="bold"
+            family="Malgun Gothic", size=18, weight="bold"
         )
         self.font_h3 = font.Font(
-            family="Apple SD Gothic Neo", size=15, weight="bold"
+            family="Malgun Gothic", size=14, weight="bold"
         )
         self.font_bold = font.Font(
-            family="Apple SD Gothic Neo", size=13, weight="bold"
+            family="Malgun Gothic", size=12, weight="bold"
         )
         self.font_italic = font.Font(
-            family="Apple SD Gothic Neo", size=13, slant="italic"
+            family="Malgun Gothic", size=12, slant="italic"
         )
         self.font_strike = font.Font(
-            family="Apple SD Gothic Neo", size=13, overstrike=True
+            family="Malgun Gothic", size=12, overstrike=True
         )
-        self.font_body = font.Font(family="Apple SD Gothic Neo", size=13)
-        self.font_mono = font.Font(family="Menlo", size=12)
-        self.font_code = font.Font(family="Menlo", size=11)
+        self.font_body = font.Font(family="Malgun Gothic", size=12)
+        self.font_mono = font.Font(family="Consolas", size=11)
+        self.font_code = font.Font(family="Consolas", size=10)
 
     def _build_menu(self) -> None:
-        """macOS 메뉴 막대에 파일과 보기 명령을 추가합니다.
+        """Windows 메뉴 막대에 파일과 보기 명령을 추가합니다.
 
         새 문서, 열기, 저장, 테마 전환과 앱 종료를 메뉴에서도 실행할 수
         있도록 표준 단축키와 함께 구성합니다.
@@ -386,38 +436,43 @@ class MarkviewApp:
         file_menu.add_command(
             label="새 문서",
             command=self.new_document,
-            accelerator="⌘N",
+            accelerator="Ctrl+N",
         )
         file_menu.add_command(
             label="열기…",
             command=self.open_document,
-            accelerator="⌘O",
+            accelerator="Ctrl+O",
         )
         file_menu.add_separator()
         file_menu.add_command(
             label="저장",
             command=self.save_document,
-            accelerator="⌘S",
+            accelerator="Ctrl+S",
         )
         file_menu.add_command(
             label="다른 이름으로 저장…",
             command=self.save_document_as,
-            accelerator="⇧⌘S",
+            accelerator="Ctrl+Shift+S",
         )
         file_menu.add_separator()
-        file_menu.add_command(label="종료", command=self.close, accelerator="⌘Q")
+        file_menu.add_command(label="종료", command=self.close, accelerator="Alt+F4")
         menubar.add_cascade(label="파일", menu=file_menu)
 
         view_menu = Menu(menubar, tearoff=False)
         view_menu.add_command(
             label="미리보기 테마 전환",
             command=self.toggle_preview_theme,
-            accelerator="⌘D",
+            accelerator="Ctrl+D",
+        )
+        view_menu.add_command(
+            label="미리보기 전용 전환",
+            command=self.toggle_preview_only,
+            accelerator="Ctrl+2",
         )
         view_menu.add_command(
             label="편집기에 포커스",
             command=self.focus_editor,
-            accelerator="⌘1",
+            accelerator="Ctrl+1",
         )
         menubar.add_cascade(label="보기", menu=view_menu)
         self.root.configure(menu=menubar)
@@ -454,7 +509,7 @@ class MarkviewApp:
             borderwidth=0,
             relief="flat",
             font=self.font_ui_bold,
-            cursor="pointinghand",
+            cursor="hand2",
         )
 
     def _build_toolbar(self) -> None:
@@ -484,7 +539,7 @@ class MarkviewApp:
             background=COLORS["top"],
             foreground="#ffffff",
             font=font.Font(
-                family="Apple SD Gothic Neo", size=17, weight="bold"
+                family="Malgun Gothic", size=16, weight="bold"
             ),
         ).pack(side=LEFT, padx=(10, 0))
 
@@ -493,6 +548,12 @@ class MarkviewApp:
         self._make_button(actions, "◐", self.toggle_preview_theme, width=2).pack(
             side=LEFT, padx=4
         )
+        self.preview_mode_button = self._make_button(
+            actions,
+            "미리보기만",
+            self.toggle_preview_only,
+        )
+        self.preview_mode_button.pack(side=LEFT, padx=4)
         self._make_button(actions, "새 문서", self.new_document).pack(
             side=LEFT, padx=4
         )
@@ -556,6 +617,7 @@ class MarkviewApp:
         """
 
         pane = Frame(self.workspace, background=COLORS["editor"])
+        self.editor_pane = pane
         self.workspace.add(pane, minsize=340, stretch="always")
 
         header = Frame(pane, background=COLORS["editor"], height=64)
@@ -836,49 +898,56 @@ class MarkviewApp:
     def _bind_shortcuts(self) -> None:
         """편집 작업에 필요한 키보드 단축키를 창 전체에 연결합니다.
 
-        macOS Command 키를 기준으로 새 문서, 열기, 저장, 테마 전환과
+        Windows Control 키를 기준으로 새 문서, 열기, 저장, 테마 전환과
         편집기 포커스를 빠르게 실행할 수 있습니다.
         """
 
-        self.root.bind_all("<Command-n>", self._shortcut_new)
-        self.root.bind_all("<Command-o>", self._shortcut_open)
-        self.root.bind_all("<Command-s>", self._shortcut_save)
-        self.root.bind_all("<Command-Shift-S>", self._shortcut_save_as)
-        self.root.bind_all("<Command-d>", self._shortcut_theme)
-        self.root.bind_all("<Command-Key-1>", self._shortcut_focus)
+        self.root.bind_all("<Control-n>", self._shortcut_new)
+        self.root.bind_all("<Control-o>", self._shortcut_open)
+        self.root.bind_all("<Control-s>", self._shortcut_save)
+        self.root.bind_all("<Control-Shift-S>", self._shortcut_save_as)
+        self.root.bind_all("<Control-d>", self._shortcut_theme)
+        self.root.bind_all("<Control-Key-2>", self._shortcut_preview_only)
+        self.root.bind_all("<Control-Key-1>", self._shortcut_focus)
 
     def _shortcut_new(self, _event: Event) -> str:
-        """Command+N 입력을 새 문서 명령으로 전달합니다."""
+        """Ctrl+N 입력을 새 문서 명령으로 전달합니다."""
 
         self.new_document()
         return "break"
 
     def _shortcut_open(self, _event: Event) -> str:
-        """Command+O 입력을 파일 열기 명령으로 전달합니다."""
+        """Ctrl+O 입력을 파일 열기 명령으로 전달합니다."""
 
         self.open_document()
         return "break"
 
     def _shortcut_save(self, _event: Event) -> str:
-        """Command+S 입력을 현재 문서 저장 명령으로 전달합니다."""
+        """Ctrl+S 입력을 현재 문서 저장 명령으로 전달합니다."""
 
         self.save_document()
         return "break"
 
     def _shortcut_save_as(self, _event: Event) -> str:
-        """Command+Shift+S 입력을 다른 이름 저장 명령으로 전달합니다."""
+        """Ctrl+Shift+S 입력을 다른 이름 저장 명령으로 전달합니다."""
 
         self.save_document_as()
         return "break"
 
     def _shortcut_theme(self, _event: Event) -> str:
-        """Command+D 입력을 미리보기 테마 전환으로 전달합니다."""
+        """Ctrl+D 입력을 미리보기 테마 전환으로 전달합니다."""
 
         self.toggle_preview_theme()
         return "break"
 
+    def _shortcut_preview_only(self, _event: Event) -> str:
+        """Ctrl+2 입력을 미리보기 전용 모드 전환으로 전달합니다."""
+
+        self.toggle_preview_only()
+        return "break"
+
     def _shortcut_focus(self, _event: Event) -> str:
-        """Command+1 입력을 편집기 포커스 명령으로 전달합니다."""
+        """Ctrl+1 입력을 편집 화면 복원과 포커스 명령으로 전달합니다."""
 
         self.focus_editor()
         return "break"
@@ -998,7 +1067,7 @@ class MarkviewApp:
     def _show_link_cursor(self, _event: Event) -> None:
         """링크 위에 포인터가 있을 때 클릭 가능한 커서를 표시합니다."""
 
-        self.preview.configure(cursor="pointinghand")
+        self.preview.configure(cursor="hand2")
 
     def _hide_link_cursor(self, _event: Event) -> None:
         """링크에서 포인터가 벗어나면 기본 미리보기 커서로 되돌립니다."""
@@ -1067,6 +1136,7 @@ class MarkviewApp:
             "markdown": self.editor.get("1.0", "end-1c"),
             "file": str(self.current_file) if self.current_file else None,
             "theme": self.preview_theme,
+            "preview_only": self.preview_only,
         }
         try:
             self.autosave_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1092,6 +1162,8 @@ class MarkviewApp:
                 if payload.get("theme") == "night":
                     self.preview_theme = "night"
                     self._apply_preview_theme()
+                if payload.get("preview_only") is True:
+                    self.preview_only = True
         except (OSError, ValueError, TypeError):
             markdown = SAMPLE_MARKDOWN
 
@@ -1100,6 +1172,7 @@ class MarkviewApp:
         self.editor.edit_modified(False)
         self.dirty = False
         self.save_state_var.set("✓ 자동 저장됨")
+        self._apply_preview_mode()
 
     def _confirm_replace(self) -> bool:
         """변경 중인 문서를 교체해도 되는지 사용자에게 확인합니다.
@@ -1150,10 +1223,10 @@ class MarkviewApp:
         self._load_path(Path(filename))
 
     def open_documents(self, *filenames: str) -> None:
-        """Finder가 전달한 문서 파일을 현재 앱 창에서 엽니다.
+        """Windows 탐색기가 전달한 문서 파일을 현재 앱 창에서 엽니다.
 
         앱이 실행 중이거나 종료된 상태에서 마크다운 파일을 더블클릭하면
-        macOS 문서 열기 이벤트가 이 메서드로 전달됩니다.
+        설치 프로그램의 파일 연결을 통해 이 메서드로 경로가 전달됩니다.
         """
 
         document_paths = [
@@ -1248,6 +1321,45 @@ class MarkviewApp:
         self._apply_preview_theme()
         self._schedule_autosave()
 
+    def toggle_preview_only(self) -> None:
+        """작성 영역을 숨기거나 다시 표시해 미리보기 전용 모드를 전환합니다."""
+
+        self.preview_only = not self.preview_only
+        self._apply_preview_mode()
+        self._schedule_autosave()
+
+    def _apply_preview_mode(self) -> None:
+        """현재 미리보기 전용 상태를 작업 공간과 전환 버튼에 적용합니다.
+
+        작성 영역을 복원할 때 편집기와 미리보기 순서를 다시 구성해
+        Windows Tk의 PanedWindow에서도 항상 올바른 좌우 배치를 유지합니다.
+        """
+
+        pane_names = {str(name) for name in self.workspace.panes()}
+        editor_name = str(self.editor_pane)
+        preview_name = str(self.preview_pane)
+
+        if self.preview_only:
+            if editor_name in pane_names:
+                self.workspace.forget(self.editor_pane)
+            self.preview_mode_button.configure(text="작성 보기")
+            return
+
+        if editor_name not in pane_names:
+            if preview_name in pane_names:
+                self.workspace.forget(self.preview_pane)
+            self.workspace.add(
+                self.editor_pane,
+                minsize=340,
+                stretch="always",
+            )
+            self.workspace.add(
+                self.preview_pane,
+                minsize=340,
+                stretch="always",
+            )
+        self.preview_mode_button.configure(text="미리보기만")
+
     def _apply_preview_theme(self) -> None:
         """현재 테마 색상을 미리보기의 모든 화면 요소에 적용합니다."""
 
@@ -1272,8 +1384,12 @@ class MarkviewApp:
         self._schedule_render()
 
     def focus_editor(self) -> None:
-        """키보드 포커스를 편집기 본문으로 이동합니다."""
+        """작성 영역을 표시하고 키보드 포커스를 편집기 본문으로 이동합니다."""
 
+        if self.preview_only:
+            self.preview_only = False
+            self._apply_preview_mode()
+            self._schedule_autosave()
         self.editor.focus_set()
 
     def close(self) -> None:
@@ -1302,7 +1418,8 @@ def run_self_test() -> int:
     assert safe_link("javascript:alert(1)") is None
     characters, words, minutes = document_stats("# 테스트\n\n문서")
     assert characters > 0 and words == 3 and minutes == 1
-    print(f"{APP_NAME} {APP_VERSION} 자체 검사 통과")
+    if sys.stdout is not None:
+        print(f"{APP_NAME} {APP_VERSION} 자체 검사 통과")
     return 0
 
 
@@ -1311,9 +1428,9 @@ def main() -> int:
 
     if "--self-test" in sys.argv:
         return run_self_test()
+    enable_windows_dpi_awareness()
     root = Tk()
     app = MarkviewApp(root)
-    root.createcommand("::tk::mac::OpenDocument", app.open_documents)
     initial_documents = [
         argument
         for argument in sys.argv[1:]
