@@ -1419,7 +1419,7 @@ def run_self_test() -> int:
     characters, words, minutes = document_stats("# 테스트\n\n문서")
     assert characters > 0 and words == 3 and minutes == 1
     if sys.stdout is not None:
-        print(f"{APP_NAME} {APP_VERSION} 자체 검사 통과")
+        print(f"Markview {APP_VERSION} self-test passed")
     return 0
 
 
