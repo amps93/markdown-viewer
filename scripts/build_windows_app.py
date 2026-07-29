@@ -190,7 +190,8 @@ def main() -> int:
     executable = build_executable(paths)
     print(executable)
     if not args.skip_installer:
-        print(build_installer(paths, executable))
+        build_installer(paths, executable)
+        print("Windows installer build completed")
     return 0
 
 
