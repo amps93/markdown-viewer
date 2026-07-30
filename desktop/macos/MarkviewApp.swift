@@ -35,9 +35,16 @@ extension UTType {
 
 @MainActor
 final class MarkdownStore: ObservableObject {
-    @Published var text = sampleMarkdown
+    @Published var text = sampleMarkdown {
+        didSet {
+            isDirty = text != savedText
+        }
+    }
     @Published var fileURL: URL?
     @Published var errorMessage: String?
+    @Published private(set) var isDirty = false
+    var confirmReplacement: (() -> Bool)?
+    private var savedText = sampleMarkdown
 
     var documentTitle: String {
         fileURL?.deletingPathExtension().lastPathComponent ?? "제목 없는 문서"
@@ -46,15 +53,21 @@ final class MarkdownStore: ObservableObject {
     /// 새 빈 문서로 편집기 상태를 초기화합니다.
     /// 표준 Command+N 메뉴와 상단 새 문서 버튼에서 사용할 수 있습니다.
     func newDocument() {
+        guard !isDirty || confirmReplacement?() == true else { return }
         text = ""
+        savedText = text
+        isDirty = false
         fileURL = nil
     }
 
     /// 지정한 URL의 UTF-8 마크다운 문서를 현재 창에 불러옵니다.
     /// Finder에서 파일을 더블클릭하면 SwiftUI onOpenURL을 통해 호출됩니다.
     func open(_ url: URL) {
+        guard !isDirty || confirmReplacement?() == true else { return }
         do {
             text = try String(contentsOf: url, encoding: .utf8)
+            savedText = text
+            isDirty = false
             fileURL = url
             NSApp.activate(ignoringOtherApps: true)
         } catch {
@@ -76,34 +89,48 @@ final class MarkdownStore: ObservableObject {
 
     /// 현재 연결된 파일에 내용을 저장하거나 새 파일 위치를 요청합니다.
     /// 상단 저장 버튼과 Command+S 메뉴에서 호출됩니다.
-    func save() {
+    @discardableResult
+    func save() -> Bool {
         guard let fileURL else {
-            saveAs()
-            return
+            return saveAs()
         }
-        write(to: fileURL)
+        return write(to: fileURL)
     }
 
     /// macOS 저장 창을 열어 새 마크다운 파일 경로를 선택합니다.
     /// 저장이 끝나면 해당 파일을 현재 문서로 연결합니다.
-    func saveAs() {
+    @discardableResult
+    func saveAs() -> Bool {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.markviewMarkdown]
         panel.nameFieldStringValue = "\(documentTitle).md"
         if panel.runModal() == .OK, let url = panel.url {
             fileURL = url
-            write(to: url)
+            return write(to: url)
         }
+        return false
     }
 
     /// 현재 문자열을 지정한 URL에 UTF-8 형식으로 기록합니다.
     /// 쓰기 오류가 발생하면 빈 화면 대신 사용자에게 오류를 표시합니다.
-    private func write(to url: URL) {
+    @discardableResult
+    private func write(to url: URL) -> Bool {
         do {
             try text.write(to: url, atomically: true, encoding: .utf8)
+            savedText = text
+            isDirty = false
+            return true
         } catch {
             errorMessage = "문서를 저장할 수 없습니다.\n\(error.localizedDescription)"
+            return false
         }
+    }
+
+    /// 저장하지 않고 계속하기를 선택했을 때 현재 내용을 기준 상태로 표시합니다.
+    /// 창 닫기와 앱 종료가 연달아 처리될 때 확인 창이 중복 표시되지 않게 합니다.
+    func acceptDiscard() {
+        savedText = text
+        isDirty = false
     }
 }
 
@@ -341,7 +368,7 @@ private func attributedMarkdown(_ source: String) -> AttributedString {
 
 @main
 @MainActor
-final class MarkviewApplication: NSObject, NSApplicationDelegate {
+final class MarkviewApplication: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let store = MarkdownStore()
     private var window: NSWindow?
 
@@ -361,6 +388,9 @@ final class MarkviewApplication: NSObject, NSApplicationDelegate {
     /// 앱 실행이 끝나면 네이티브 편집기 창을 생성해 화면에 표시합니다.
     /// Finder가 파일 없이 앱만 실행한 경우에도 빈 화면이 생기지 않게 합니다.
     func applicationDidFinishLaunching(_ notification: Notification) {
+        store.confirmReplacement = { [weak self] in
+            self?.confirmSaveIfNeeded() ?? false
+        }
         showWindow()
     }
 
@@ -420,6 +450,20 @@ final class MarkviewApplication: NSObject, NSApplicationDelegate {
         true
     }
 
+    /// 앱 종료 요청 전에 저장되지 않은 변경 내용을 처리할지 확인합니다.
+    /// 저장, 저장 안 함, 취소 중 사용자가 선택한 결과를 macOS 종료 흐름에 반영합니다.
+    func applicationShouldTerminate(
+        _ sender: NSApplication
+    ) -> NSApplication.TerminateReply {
+        confirmSaveIfNeeded() ? .terminateNow : .terminateCancel
+    }
+
+    /// 창의 닫기 버튼을 눌렀을 때 저장 여부 확인 결과에 따라 닫기를 허용합니다.
+    /// 저장 창을 취소하거나 확인 창에서 취소하면 현재 창을 그대로 유지합니다.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        confirmSaveIfNeeded()
+    }
+
     /// SwiftUI 편집 화면을 담는 NSWindow를 필요할 때 한 번 생성하고 표시합니다.
     /// 파일 열기 이벤트가 SwiftUI Scene보다 먼저 와도 실제 창이 반드시 나타납니다.
     func showWindow() {
@@ -459,6 +503,7 @@ final class MarkviewApplication: NSObject, NSApplicationDelegate {
             created.minSize = NSSize(width: 920, height: 620)
             created.setFrameAutosaveName("MarkviewMainWindow")
             created.contentView = NSHostingView(rootView: workspace)
+            created.delegate = self
             created.center()
             window = created
         }
@@ -556,6 +601,28 @@ final class MarkviewApplication: NSObject, NSApplicationDelegate {
             action: #selector(NSText.selectAll(_:)),
             keyEquivalent: "a"
         )
+        editMenu.addItem(.separator())
+        let findItem = NSMenuItem(
+            title: "찾기 및 바꾸기…",
+            action: #selector(NSTextView.performTextFinderAction(_:)),
+            keyEquivalent: "f"
+        )
+        findItem.tag = NSTextFinder.Action.showFindInterface.rawValue
+        editMenu.addItem(findItem)
+        let findNextItem = NSMenuItem(
+            title: "다음 찾기",
+            action: #selector(NSTextView.performTextFinderAction(_:)),
+            keyEquivalent: "g"
+        )
+        findNextItem.tag = NSTextFinder.Action.nextMatch.rawValue
+        editMenu.addItem(findNextItem)
+        let findPreviousItem = NSMenuItem(
+            title: "이전 찾기",
+            action: #selector(NSTextView.performTextFinderAction(_:)),
+            keyEquivalent: "G"
+        )
+        findPreviousItem.tag = NSTextFinder.Action.previousMatch.rawValue
+        editMenu.addItem(findPreviousItem)
         mainMenu.addItem(editItem)
 
         let viewItem = NSMenuItem()
@@ -640,6 +707,30 @@ final class MarkviewApplication: NSObject, NSApplicationDelegate {
             name: .focusMarkviewEditor,
             object: nil
         )
+    }
+
+    /// 저장되지 않은 수정이 있으면 저장, 저장 안 함, 취소 선택 창을 표시합니다.
+    /// 파일 저장까지 성공한 경우에만 문서 교체·창 닫기·앱 종료를 계속 허용합니다.
+    private func confirmSaveIfNeeded() -> Bool {
+        guard store.isDirty else { return true }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "변경 내용을 저장할까요?"
+        alert.informativeText = "\(store.documentTitle)의 변경 내용이 저장되지 않았습니다."
+        alert.addButton(withTitle: "저장")
+        alert.addButton(withTitle: "저장 안 함")
+        alert.addButton(withTitle: "취소")
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return store.save()
+        case .alertSecondButtonReturn:
+            store.acceptDiscard()
+            return true
+        default:
+            return false
+        }
     }
 }
 
@@ -828,7 +919,10 @@ struct MarkviewWorkspace: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    ForEach(parseMarkdownBlocks(store.text)) { block in
+                    ForEach(
+                        Array(parseMarkdownBlocks(store.text).enumerated()),
+                        id: \.offset
+                    ) { _, block in
                         PreviewBlock(block: block, night: nightPreview)
                     }
                 }
