@@ -366,29 +366,23 @@ private func attributedMarkdown(_ source: String) -> AttributedString {
         ?? AttributedString(source)
 }
 
-struct AutoHidingVerticalScroller: NSViewRepresentable {
-    /// SwiftUI 스크롤 영역 내부에 배치할 투명 AppKit 뷰를 생성합니다.
-    /// 이 뷰는 상위 NSScrollView를 찾는 기준점으로만 사용됩니다.
-    func makeNSView(context: Context) -> NSView {
-        NSView(frame: .zero)
-    }
+private struct PreviewScrollOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
 
-    /// 상위 NSScrollView에 편집창과 같은 자동 숨김 오버레이 스크롤바를 적용합니다.
-    /// 스크롤하는 동안 나타나고 입력이 멈추면 시스템 애니메이션으로 사라집니다.
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            var ancestor = nsView.superview
-            while let current = ancestor {
-                if let scrollView = current as? NSScrollView {
-                    scrollView.hasVerticalScroller = true
-                    scrollView.autohidesScrollers = true
-                    scrollView.scrollerStyle = .overlay
-                    scrollView.scrollerKnobStyle = .default
-                    return
-                }
-                ancestor = current.superview
-            }
-        }
+    /// 미리보기 콘텐츠의 현재 세로 위치를 하위 뷰에서 상위 뷰로 전달합니다.
+    /// 스크롤 위치 변화가 있을 때 가장 최근에 측정된 값을 사용합니다.
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+private struct PreviewContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+
+    /// 미리보기 전체 콘텐츠 높이를 하위 뷰에서 상위 뷰로 전달합니다.
+    /// 스크롤 표시기의 길이와 이동 범위를 계산할 때 사용합니다.
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
@@ -772,6 +766,12 @@ struct MarkviewWorkspace: View {
     @AppStorage("markview.previewTheme") private var nightPreview = false
     @AppStorage("markview.previewOnly") private var previewOnly = false
     @FocusState private var editorFocused: Bool
+    @State private var previewScrollOffset: CGFloat = 0
+    @State private var previewScrollOrigin: CGFloat?
+    @State private var previewContentHeight: CGFloat = 0
+    @State private var previewViewportHeight: CGFloat = 0
+    @State private var previewScrollbarVisible = false
+    @State private var previewScrollbarHideGeneration = 0
 
     private var documentTitle: String {
         store.documentTitle
@@ -783,6 +783,74 @@ struct MarkviewWorkspace: View {
 
     private var readingMinutes: Int {
         max(1, Int(ceil(Double(wordCount) / 250.0)))
+    }
+
+    /// 미리보기의 새 스크롤 위치를 반영하고 표시기를 잠시 노출합니다.
+    /// 사용자가 스크롤을 멈추면 마지막 호출을 기준으로 0.7초 뒤 부드럽게 숨깁니다.
+    private func updatePreviewScrollPosition(_ newOffset: CGFloat) {
+        if previewScrollOrigin == nil {
+            previewScrollOrigin = newOffset
+            previewScrollOffset = newOffset
+            return
+        }
+
+        guard abs(newOffset - previewScrollOffset) > 0.5 else { return }
+        previewScrollOffset = newOffset
+        guard previewContentHeight > previewViewportHeight + 1 else { return }
+
+        previewScrollbarHideGeneration += 1
+        let generation = previewScrollbarHideGeneration
+        withAnimation(.easeOut(duration: 0.12)) {
+            previewScrollbarVisible = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            guard generation == previewScrollbarHideGeneration else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                previewScrollbarVisible = false
+            }
+        }
+    }
+
+    /// 현재 스크롤 진행률과 콘텐츠 비율에 맞춘 자체 미리보기 스크롤 표시기를 그립니다.
+    /// macOS의 시스템 스크롤바 표시 설정과 관계없이 스크롤 중에만 나타납니다.
+    private var previewScrollbar: some View {
+        GeometryReader { geometry in
+            let trackHeight = max(geometry.size.height - 12, 1)
+            let visibleRatio = min(
+                max(previewViewportHeight / max(previewContentHeight, 1), 0),
+                1
+            )
+            let thumbHeight = min(
+                trackHeight,
+                max(42, trackHeight * visibleRatio)
+            )
+            let maximumOffset = max(
+                previewContentHeight - previewViewportHeight,
+                1
+            )
+            let origin = previewScrollOrigin ?? previewScrollOffset
+            let progress = min(
+                max((origin - previewScrollOffset) / maximumOffset, 0),
+                1
+            )
+            let travel = max(trackHeight - thumbHeight, 0)
+
+            Capsule()
+                .fill(
+                    nightPreview
+                        ? Color.white.opacity(0.48)
+                        : Color.black.opacity(0.36)
+                )
+                .frame(width: 7, height: thumbHeight)
+                .offset(y: 6 + travel * progress)
+                .opacity(
+                    previewContentHeight > previewViewportHeight + 1
+                    && previewScrollbarVisible ? 1 : 0
+                )
+        }
+        .frame(width: 13)
+        .padding(.trailing, 2)
+        .allowsHitTesting(false)
     }
 
     var body: some View {
@@ -813,6 +881,7 @@ struct MarkviewWorkspace: View {
             )
         ) { _ in
             previewOnly.toggle()
+            previewScrollOrigin = nil
         }
     }
 
@@ -943,23 +1012,58 @@ struct MarkviewWorkspace: View {
                 dark: nightPreview
             )
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    ForEach(
-                        Array(parseMarkdownBlocks(store.text).enumerated()),
-                        id: \.offset
-                    ) { _, block in
-                        PreviewBlock(block: block, night: nightPreview)
+            GeometryReader { viewport in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        ForEach(
+                            Array(parseMarkdownBlocks(store.text).enumerated()),
+                            id: \.offset
+                        ) { _, block in
+                            PreviewBlock(block: block, night: nightPreview)
+                        }
+                    }
+                    .frame(
+                        maxWidth: previewOnly ? 920 : .infinity,
+                        alignment: .leading
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 58)
+                    .padding(.vertical, 44)
+                    .background {
+                        GeometryReader { content in
+                            Color.clear.preference(
+                                key: PreviewContentHeightKey.self,
+                                value: content.size.height
+                            )
+                        }
+                    }
+                    .background {
+                        GeometryReader { position in
+                            Color.clear.preference(
+                                key: PreviewScrollOffsetKey.self,
+                                value: position.frame(
+                                    in: .named("markviewPreviewScroll")
+                                ).minY
+                            )
+                        }
                     }
                 }
-                .frame(
-                    maxWidth: previewOnly ? 920 : .infinity,
-                    alignment: .leading
-                )
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 58)
-                .padding(.vertical, 44)
-                .background(AutoHidingVerticalScroller())
+                .coordinateSpace(name: "markviewPreviewScroll")
+                .onAppear {
+                    previewViewportHeight = viewport.size.height
+                }
+                .onChange(of: viewport.size.height) { newHeight in
+                    previewViewportHeight = newHeight
+                }
+                .onPreferenceChange(PreviewContentHeightKey.self) { height in
+                    previewContentHeight = height
+                }
+                .onPreferenceChange(PreviewScrollOffsetKey.self) { offset in
+                    updatePreviewScrollPosition(offset)
+                }
+                .overlay(alignment: .topTrailing) {
+                    previewScrollbar
+                }
             }
             .background(background)
 
