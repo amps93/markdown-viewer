@@ -366,6 +366,31 @@ private func attributedMarkdown(_ source: String) -> AttributedString {
         ?? AttributedString(source)
 }
 
+final class MarkviewScroller: NSScroller {
+    /// 스크롤 트랙을 항상 구분되는 중간 회색으로 그립니다.
+    /// macOS의 자동 숨김·투명도 설정과 관계없이 스크롤 위치 영역을 표시합니다.
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {
+        NSColor(calibratedWhite: 0.45, alpha: 0.22).setFill()
+        NSBezierPath(
+            roundedRect: slotRect.insetBy(dx: 3, dy: 2),
+            xRadius: 5,
+            yRadius: 5
+        ).fill()
+    }
+
+    /// 현재 스크롤 위치를 나타내는 손잡이를 진한 색상으로 직접 그립니다.
+    /// 긴 문서와 짧은 문서 모두 오른쪽에서 명확하게 식별할 수 있습니다.
+    override func drawKnob() {
+        let knobRect = rect(for: .knob).insetBy(dx: 3, dy: 1)
+        NSColor(calibratedWhite: 0.25, alpha: 0.78).setFill()
+        NSBezierPath(
+            roundedRect: knobRect,
+            xRadius: 5,
+            yRadius: 5
+        ).fill()
+    }
+}
+
 struct AlwaysVisibleVerticalScroller: NSViewRepresentable {
     /// SwiftUI 스크롤 영역 내부에 배치할 투명 AppKit 뷰를 생성합니다.
     /// 이 뷰는 상위 NSScrollView를 찾는 기준점으로만 사용됩니다.
@@ -380,6 +405,9 @@ struct AlwaysVisibleVerticalScroller: NSViewRepresentable {
             var ancestor = nsView.superview
             while let current = ancestor {
                 if let scrollView = current as? NSScrollView {
+                    if !(scrollView.verticalScroller is MarkviewScroller) {
+                        scrollView.verticalScroller = MarkviewScroller()
+                    }
                     scrollView.hasVerticalScroller = true
                     scrollView.autohidesScrollers = false
                     scrollView.scrollerStyle = .legacy
