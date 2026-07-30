@@ -934,6 +934,7 @@ struct MarkviewWorkspace: View {
                 .padding(.horizontal, 58)
                 .padding(.vertical, 44)
             }
+            .scrollIndicators(.visible, axes: .vertical)
             .background(background)
 
             HStack {
