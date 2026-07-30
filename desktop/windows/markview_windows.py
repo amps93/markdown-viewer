@@ -36,6 +36,7 @@ from tkinter import (
     StringVar,
     Text,
     Tk,
+    Toplevel,
     filedialog,
     font,
     messagebox,
@@ -347,6 +348,9 @@ class MarkviewApp:
         self.render_job: Optional[str] = None
         self.autosave_job: Optional[str] = None
         self.link_counter = 0
+        self.find_window: Optional[Toplevel] = None
+        self.find_var = StringVar()
+        self.replace_var = StringVar()
         appdata = Path(
             os.environ.get(
                 "APPDATA",
@@ -457,6 +461,19 @@ class MarkviewApp:
         file_menu.add_separator()
         file_menu.add_command(label="종료", command=self.close, accelerator="Alt+F4")
         menubar.add_cascade(label="파일", menu=file_menu)
+
+        edit_menu = Menu(menubar, tearoff=False)
+        edit_menu.add_command(
+            label="찾기 및 바꾸기…",
+            command=self.show_find_replace,
+            accelerator="Ctrl+F",
+        )
+        edit_menu.add_command(
+            label="다음 찾기",
+            command=self.find_next,
+            accelerator="F3",
+        )
+        menubar.add_cascade(label="편집", menu=edit_menu)
 
         view_menu = Menu(menubar, tearoff=False)
         view_menu.add_command(
@@ -906,6 +923,8 @@ class MarkviewApp:
         self.root.bind_all("<Control-o>", self._shortcut_open)
         self.root.bind_all("<Control-s>", self._shortcut_save)
         self.root.bind_all("<Control-Shift-S>", self._shortcut_save_as)
+        self.root.bind_all("<Control-f>", self._shortcut_find)
+        self.root.bind_all("<F3>", self._shortcut_find_next)
         self.root.bind_all("<Control-d>", self._shortcut_theme)
         self.root.bind_all("<Control-Key-2>", self._shortcut_preview_only)
         self.root.bind_all("<Control-Key-1>", self._shortcut_focus)
@@ -934,6 +953,18 @@ class MarkviewApp:
         self.save_document_as()
         return "break"
 
+    def _shortcut_find(self, _event: Event) -> str:
+        """Ctrl+F 입력으로 찾기 및 바꾸기 창을 표시합니다."""
+
+        self.show_find_replace()
+        return "break"
+
+    def _shortcut_find_next(self, _event: Event) -> str:
+        """F3 입력으로 현재 검색어의 다음 위치를 선택합니다."""
+
+        self.find_next()
+        return "break"
+
     def _shortcut_theme(self, _event: Event) -> str:
         """Ctrl+D 입력을 미리보기 테마 전환으로 전달합니다."""
 
@@ -957,6 +988,123 @@ class MarkviewApp:
 
         self.editor.insert("insert", "  ")
         return "break"
+
+    def show_find_replace(self) -> None:
+        """편집기 위에 텍스트 찾기 및 바꾸기 도구 창을 표시합니다.
+
+        이미 창이 열려 있으면 새 창을 만들지 않고 검색어 입력 칸으로
+        포커스를 이동해 Ctrl+F를 반복해서 사용해도 상태를 유지합니다.
+        """
+
+        if self.find_window is not None and self.find_window.winfo_exists():
+            self.find_window.deiconify()
+            self.find_window.lift()
+            self.find_window.focus_force()
+            return
+
+        window = Toplevel(self.root)
+        self.find_window = window
+        window.title("찾기 및 바꾸기")
+        window.resizable(False, False)
+        window.transient(self.root)
+        window.protocol("WM_DELETE_WINDOW", self._close_find_replace)
+
+        body = Frame(window, padx=14, pady=14)
+        body.pack(fill=BOTH, expand=True)
+        Label(body, text="찾을 내용", anchor="w").grid(
+            row=0, column=0, sticky="w", padx=(0, 10), pady=4
+        )
+        find_entry = Entry(body, textvariable=self.find_var, width=36)
+        find_entry.grid(row=0, column=1, columnspan=3, sticky="ew", pady=4)
+        Label(body, text="바꿀 내용", anchor="w").grid(
+            row=1, column=0, sticky="w", padx=(0, 10), pady=4
+        )
+        Entry(body, textvariable=self.replace_var, width=36).grid(
+            row=1, column=1, columnspan=3, sticky="ew", pady=4
+        )
+        Button(body, text="다음 찾기", command=self.find_next).grid(
+            row=2, column=1, padx=3, pady=(10, 0)
+        )
+        Button(body, text="바꾸기", command=self.replace_current).grid(
+            row=2, column=2, padx=3, pady=(10, 0)
+        )
+        Button(body, text="모두 바꾸기", command=self.replace_all).grid(
+            row=2, column=3, padx=3, pady=(10, 0)
+        )
+        find_entry.bind("<Return>", lambda _event: self.find_next())
+        find_entry.focus_set()
+
+    def _close_find_replace(self) -> None:
+        """찾기 및 바꾸기 도구 창을 닫고 참조를 초기화합니다."""
+
+        if self.find_window is not None:
+            self.find_window.destroy()
+        self.find_window = None
+        self.editor.focus_set()
+
+    def find_next(self) -> bool:
+        """현재 검색어의 다음 위치를 찾아 선택하고 편집기 화면에 표시합니다.
+
+        문서 끝까지 찾지 못하면 처음부터 한 번 더 검색하며, 검색어가
+        없거나 일치하는 텍스트가 없으면 거짓을 반환합니다.
+        """
+
+        needle = self.find_var.get()
+        if not needle:
+            return False
+        try:
+            start = self.editor.index("sel.last")
+        except Exception:
+            start = self.editor.index("insert")
+        position = self.editor.search(needle, start, stopindex=END)
+        if not position:
+            position = self.editor.search(needle, "1.0", stopindex=start)
+        if not position:
+            self.root.bell()
+            return False
+        end = f"{position}+{len(needle)}c"
+        self.editor.tag_remove("sel", "1.0", END)
+        self.editor.tag_add("sel", position, end)
+        self.editor.mark_set("insert", end)
+        self.editor.see(position)
+        self.editor.focus_set()
+        return True
+
+    def replace_current(self) -> None:
+        """현재 선택 영역이 검색어와 같으면 바꾼 뒤 다음 결과를 찾습니다."""
+
+        needle = self.find_var.get()
+        if not needle:
+            return
+        try:
+            selected = self.editor.get("sel.first", "sel.last")
+        except Exception:
+            selected = ""
+        if selected != needle:
+            self.find_next()
+            return
+        self.editor.delete("sel.first", "sel.last")
+        self.editor.insert("insert", self.replace_var.get())
+        self.find_next()
+
+    def replace_all(self) -> None:
+        """문서 전체에서 검색어를 바꾸고 변경된 개수를 안내합니다."""
+
+        needle = self.find_var.get()
+        if not needle:
+            return
+        markdown = self.editor.get("1.0", "end-1c")
+        count = markdown.count(needle)
+        if count == 0:
+            self.root.bell()
+            return
+        self.editor.delete("1.0", END)
+        self.editor.insert("1.0", markdown.replace(needle, self.replace_var.get()))
+        messagebox.showinfo(
+            "모두 바꾸기",
+            f"{count:,}개 항목을 바꿨습니다.",
+            parent=self.find_window or self.root,
+        )
 
     def _on_title_change(self, *_args) -> None:
         """문서 제목 변경을 감지해 저장 대기 상태로 표시합니다."""
@@ -1175,20 +1323,24 @@ class MarkviewApp:
         self._apply_preview_mode()
 
     def _confirm_replace(self) -> bool:
-        """변경 중인 문서를 교체해도 되는지 사용자에게 확인합니다.
+        """저장되지 않은 변경을 저장, 버리기, 취소 중 선택하게 합니다.
 
-        자동 저장 사실을 안내하며 새 문서나 다른 파일을 열기 전에
-        현재 화면을 교체할지 묻습니다.
+        새 문서, 파일 열기와 앱 종료에서 공통으로 호출하며 저장을 선택한
+        경우 실제 파일 기록이 성공해야 다음 동작을 계속 허용합니다.
         """
 
         if not self.dirty:
             return True
-        return messagebox.askyesno(
-            "현재 문서 바꾸기",
-            "저장하지 않은 변경 내용은 자동 복구용으로 보관되어 있습니다.\n"
-            "현재 문서를 바꿀까요?",
+        choice = messagebox.askyesnocancel(
+            "변경 내용 저장",
+            "현재 문서의 변경 내용을 저장할까요?",
             parent=self.root,
         )
+        if choice is None:
+            return False
+        if choice:
+            return self.save_document()
+        return True
 
     def new_document(self) -> None:
         """빈 마크다운 문서를 새로 시작합니다."""
@@ -1266,20 +1418,19 @@ class MarkviewApp:
         self._schedule_render()
         self._schedule_autosave()
 
-    def save_document(self) -> None:
+    def save_document(self) -> bool:
         """현재 문서를 연결된 파일에 저장합니다.
 
         아직 파일 경로가 정해지지 않은 새 문서는 다른 이름으로 저장 창을
-        열어 사용자가 위치와 이름을 선택하게 합니다.
+        열며 저장 성공 여부를 참 또는 거짓으로 반환합니다.
         """
 
         if self.current_file is None:
-            self.save_document_as()
-            return
-        self._save_to_path(self.current_file)
+            return self.save_document_as()
+        return self._save_to_path(self.current_file)
 
-    def save_document_as(self) -> None:
-        """현재 문서를 사용자가 선택한 새 경로에 저장합니다."""
+    def save_document_as(self) -> bool:
+        """현재 문서를 새 경로에 저장하고 성공 여부를 반환합니다."""
 
         suggested = re.sub(r'[\\/:*?"<>|]', "", self.title_var.get()).strip()
         filename = filedialog.asksaveasfilename(
@@ -1293,13 +1444,13 @@ class MarkviewApp:
             ],
         )
         if not filename:
-            return
+            return False
         self.current_file = Path(filename)
         self.title_var.set(self.current_file.stem)
-        self._save_to_path(self.current_file)
+        return self._save_to_path(self.current_file)
 
-    def _save_to_path(self, path: Path) -> None:
-        """현재 편집기 내용을 지정한 UTF-8 파일에 기록합니다."""
+    def _save_to_path(self, path: Path) -> bool:
+        """현재 편집기 내용을 UTF-8 파일에 기록하고 성공 여부를 반환합니다."""
 
         try:
             path.write_text(self.editor.get("1.0", "end-1c"), encoding="utf-8")
@@ -1309,10 +1460,11 @@ class MarkviewApp:
                 f"파일을 저장하는 중 문제가 생겼습니다.\n{error}",
                 parent=self.root,
             )
-            return
+            return False
         self.dirty = False
         self.save_state_var.set("✓ 파일에 저장됨")
         self._schedule_autosave()
+        return True
 
     def toggle_preview_theme(self) -> None:
         """미리보기를 종이색과 야간색 테마 사이에서 전환합니다."""
@@ -1393,8 +1545,10 @@ class MarkviewApp:
         self.editor.focus_set()
 
     def close(self) -> None:
-        """자동 저장을 완료한 뒤 앱 창을 안전하게 닫습니다."""
+        """저장 여부를 확인하고 자동 복구 세션을 기록한 뒤 창을 닫습니다."""
 
+        if not self._confirm_replace():
+            return
         if self.render_job is not None:
             self.root.after_cancel(self.render_job)
         if self.autosave_job is not None:
