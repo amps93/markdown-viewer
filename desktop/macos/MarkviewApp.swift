@@ -366,6 +366,32 @@ private func attributedMarkdown(_ source: String) -> AttributedString {
         ?? AttributedString(source)
 }
 
+struct AlwaysVisibleVerticalScroller: NSViewRepresentable {
+    /// SwiftUI 스크롤 영역 내부에 배치할 투명 AppKit 뷰를 생성합니다.
+    /// 이 뷰는 상위 NSScrollView를 찾는 기준점으로만 사용됩니다.
+    func makeNSView(context: Context) -> NSView {
+        NSView(frame: .zero)
+    }
+
+    /// 상위 NSScrollView의 자동 숨김을 끄고 고정형 세로 스크롤바를 표시합니다.
+    /// 미리보기 전용 화면으로 전환되어 뷰 계층이 바뀌어도 다시 설정합니다.
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            var ancestor = nsView.superview
+            while let current = ancestor {
+                if let scrollView = current as? NSScrollView {
+                    scrollView.hasVerticalScroller = true
+                    scrollView.autohidesScrollers = false
+                    scrollView.scrollerStyle = .legacy
+                    scrollView.scrollerKnobStyle = .default
+                    return
+                }
+                ancestor = current.superview
+            }
+        }
+    }
+}
+
 @main
 @MainActor
 final class MarkviewApplication: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -933,6 +959,7 @@ struct MarkviewWorkspace: View {
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 58)
                 .padding(.vertical, 44)
+                .background(AlwaysVisibleVerticalScroller())
             }
             .scrollIndicators(.visible, axes: .vertical)
             .background(background)
