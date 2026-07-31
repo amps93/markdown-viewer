@@ -46,7 +46,7 @@ from typing import List, Optional, Sequence, Tuple
 
 
 APP_NAME = "마크뷰"
-APP_VERSION = "2.2.7"
+APP_VERSION = "2.2.8"
 
 COLORS = {
     "top": "#112829",

@@ -1126,22 +1126,11 @@ struct MarkviewWorkspace: View {
 
     private var topBar: some View {
         HStack(spacing: 14) {
-            ZStack(alignment: .bottomTrailing) {
-                RoundedRectangle(cornerRadius: 9)
-                    .stroke(.white.opacity(0.8), lineWidth: 1.5)
-                    .frame(width: 36, height: 36)
-                Text("M")
-                    .font(.system(size: 17, weight: .black))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                Text("↘")
-                    .font(.system(size: 9, weight: .black))
-                    .foregroundStyle(.white)
-                    .frame(width: 17, height: 17)
-                    .background(Color(hex: 0xFF6947))
-                    .clipShape(Circle())
-                    .offset(x: 5, y: 5)
-            }
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 42, height: 42)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             Text("마크뷰")
                 .font(.system(size: 18, weight: .bold))
                 .foregroundStyle(.white)
@@ -1162,12 +1151,12 @@ struct MarkviewWorkspace: View {
             Button {
                 nightPreview.toggle()
             } label: {
-                Image(
-                    systemName: nightPreview
+                Label(
+                    "테마",
+                    systemImage: nightPreview
                         ? "sun.max.fill"
                         : "circle.lefthalf.filled"
                 )
-                .frame(width: 24, height: 24)
             }
             .buttonStyle(MarkviewToolbarButtonStyle())
             .help("미리보기 테마 전환")
