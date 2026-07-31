@@ -45,7 +45,7 @@ from typing import List, Optional, Sequence, Tuple
 
 
 APP_NAME = "마크뷰"
-APP_VERSION = "2.2.4"
+APP_VERSION = "2.2.5"
 
 COLORS = {
     "top": "#112829",
@@ -349,6 +349,7 @@ class MarkviewApp:
         self.autosave_job: Optional[str] = None
         self.link_counter = 0
         self.find_window: Optional[Toplevel] = None
+        self.find_preview_mode = False
         self.find_var = StringVar()
         self.replace_var = StringVar()
         appdata = Path(
@@ -465,7 +466,7 @@ class MarkviewApp:
         edit_menu = Menu(menubar, tearoff=False)
         edit_menu.add_command(
             label="찾기 및 바꾸기…",
-            command=self.show_find_replace,
+            command=self.show_find,
             accelerator="Ctrl+F",
         )
         edit_menu.add_command(
@@ -911,6 +912,16 @@ class MarkviewApp:
         self.preview.tag_configure(
             "rule", font=self.font_body, foreground=COLORS["line"], justify="center"
         )
+        self.preview.tag_configure(
+            "preview_find_all",
+            background="#826f2a" if night else "#ffe784",
+            foreground="#ffffff" if night else COLORS["ink"],
+        )
+        self.preview.tag_configure(
+            "preview_find_current",
+            background=COLORS["coral"],
+            foreground="#ffffff",
+        )
 
     def _bind_shortcuts(self) -> None:
         """편집 작업에 필요한 키보드 단축키를 창 전체에 연결합니다.
@@ -954,9 +965,9 @@ class MarkviewApp:
         return "break"
 
     def _shortcut_find(self, _event: Event) -> str:
-        """Ctrl+F 입력으로 찾기 및 바꾸기 창을 표시합니다."""
+        """Ctrl+F 입력으로 현재 화면에 맞는 찾기 창을 표시합니다."""
 
-        self.show_find_replace()
+        self.show_find()
         return "break"
 
     def _shortcut_find_next(self, _event: Event) -> str:
@@ -989,6 +1000,23 @@ class MarkviewApp:
         self.editor.insert("insert", "  ")
         return "break"
 
+    def show_find(self) -> None:
+        """현재 화면에 맞춰 편집기 또는 미리보기 찾기 창을 표시합니다.
+
+        미리보기 전용 모드에서는 바꾸기 없이 렌더링된 문서를 검색하고,
+        작성 화면에서는 기존 찾기 및 바꾸기 기능을 그대로 제공합니다.
+        """
+
+        preview_mode = self.preview_only
+        if (
+            self.find_window is not None
+            and self.find_window.winfo_exists()
+            and preview_mode != self.find_preview_mode
+        ):
+            self._close_find_replace()
+        self.find_preview_mode = preview_mode
+        self.show_find_replace()
+
     def show_find_replace(self) -> None:
         """편집기 위에 텍스트 찾기 및 바꾸기 도구 창을 표시합니다.
 
@@ -1004,10 +1032,13 @@ class MarkviewApp:
 
         window = Toplevel(self.root)
         self.find_window = window
-        window.title("찾기 및 바꾸기")
+        window.title(
+            "미리보기 찾기" if self.find_preview_mode else "찾기 및 바꾸기"
+        )
         window.resizable(False, False)
         window.transient(self.root)
         window.protocol("WM_DELETE_WINDOW", self._close_find_replace)
+        window.bind("<Escape>", lambda _event: self._close_find_replace())
 
         body = Frame(window, padx=14, pady=14)
         body.pack(fill=BOTH, expand=True)
@@ -1016,21 +1047,24 @@ class MarkviewApp:
         )
         find_entry = Entry(body, textvariable=self.find_var, width=36)
         find_entry.grid(row=0, column=1, columnspan=3, sticky="ew", pady=4)
-        Label(body, text="바꿀 내용", anchor="w").grid(
-            row=1, column=0, sticky="w", padx=(0, 10), pady=4
-        )
-        Entry(body, textvariable=self.replace_var, width=36).grid(
-            row=1, column=1, columnspan=3, sticky="ew", pady=4
-        )
+        button_row = 1 if self.find_preview_mode else 2
+        if not self.find_preview_mode:
+            Label(body, text="바꿀 내용", anchor="w").grid(
+                row=1, column=0, sticky="w", padx=(0, 10), pady=4
+            )
+            Entry(body, textvariable=self.replace_var, width=36).grid(
+                row=1, column=1, columnspan=3, sticky="ew", pady=4
+            )
         Button(body, text="다음 찾기", command=self.find_next).grid(
-            row=2, column=1, padx=3, pady=(10, 0)
+            row=button_row, column=1, padx=3, pady=(10, 0)
         )
-        Button(body, text="바꾸기", command=self.replace_current).grid(
-            row=2, column=2, padx=3, pady=(10, 0)
-        )
-        Button(body, text="모두 바꾸기", command=self.replace_all).grid(
-            row=2, column=3, padx=3, pady=(10, 0)
-        )
+        if not self.find_preview_mode:
+            Button(body, text="바꾸기", command=self.replace_current).grid(
+                row=button_row, column=2, padx=3, pady=(10, 0)
+            )
+            Button(body, text="모두 바꾸기", command=self.replace_all).grid(
+                row=button_row, column=3, padx=3, pady=(10, 0)
+            )
         find_entry.bind("<Return>", lambda _event: self.find_next())
         find_entry.focus_set()
 
@@ -1040,7 +1074,12 @@ class MarkviewApp:
         if self.find_window is not None:
             self.find_window.destroy()
         self.find_window = None
-        self.editor.focus_set()
+        self.preview.tag_remove("preview_find_all", "1.0", END)
+        self.preview.tag_remove("preview_find_current", "1.0", END)
+        if self.preview_only:
+            self.preview.focus_set()
+        else:
+            self.editor.focus_set()
 
     def find_next(self) -> bool:
         """현재 검색어의 다음 위치를 찾아 선택하고 편집기 화면에 표시합니다.
@@ -1049,9 +1088,13 @@ class MarkviewApp:
         없거나 일치하는 텍스트가 없으면 거짓을 반환합니다.
         """
 
+        if self.find_window is None:
+            self.find_preview_mode = self.preview_only
         needle = self.find_var.get()
         if not needle:
             return False
+        if self.find_preview_mode:
+            return self._find_next_in_preview(needle)
         try:
             start = self.editor.index("sel.last")
         except Exception:
@@ -1068,6 +1111,68 @@ class MarkviewApp:
         self.editor.mark_set("insert", end)
         self.editor.see(position)
         self.editor.focus_set()
+        return True
+
+    def _highlight_preview_matches(self, needle: str) -> int:
+        """미리보기에서 검색어와 일치하는 모든 문구를 강조합니다.
+
+        대소문자를 구분하지 않고 문서 전체를 한 번 순회하며 일치 개수를
+        반환하고, 다음 찾기에서 사용할 공통 강조 태그를 적용합니다.
+        """
+
+        self.preview.tag_remove("preview_find_all", "1.0", END)
+        if not needle:
+            return 0
+        count = 0
+        position = "1.0"
+        while True:
+            position = self.preview.search(
+                needle,
+                position,
+                stopindex=END,
+                nocase=True,
+            )
+            if not position:
+                break
+            end = f"{position}+{len(needle)}c"
+            self.preview.tag_add("preview_find_all", position, end)
+            position = end
+            count += 1
+        return count
+
+    def _find_next_in_preview(self, needle: str) -> bool:
+        """미리보기 검색의 다음 결과를 강조하고 화면 안으로 이동합니다.
+
+        마지막 결과 다음에는 문서 처음으로 순환하며 편집 내용은 변경하지
+        않고 렌더링된 미리보기의 태그와 스크롤 위치만 갱신합니다.
+        """
+
+        if self._highlight_preview_matches(needle) == 0:
+            self.preview.tag_remove("preview_find_current", "1.0", END)
+            self.root.bell()
+            return False
+        current_ranges = self.preview.tag_ranges("preview_find_current")
+        start = current_ranges[1] if current_ranges else "1.0"
+        position = self.preview.search(
+            needle,
+            start,
+            stopindex=END,
+            nocase=True,
+        )
+        if not position:
+            position = self.preview.search(
+                needle,
+                "1.0",
+                stopindex=END,
+                nocase=True,
+            )
+        if not position:
+            return False
+        end = f"{position}+{len(needle)}c"
+        self.preview.tag_remove("preview_find_current", "1.0", END)
+        self.preview.tag_add("preview_find_current", position, end)
+        self.preview.tag_raise("preview_find_current")
+        self.preview.see(position)
         return True
 
     def replace_current(self) -> None:
@@ -1267,6 +1372,13 @@ class MarkviewApp:
                 self.preview.insert(END, "━━━━━━━━━━━━━━━━━━━━\n\n", ("rule",))
 
         self.preview.configure(state="disabled")
+        if (
+            self.find_preview_mode
+            and self.find_window is not None
+            and self.find_window.winfo_exists()
+            and self.find_var.get()
+        ):
+            self._highlight_preview_matches(self.find_var.get())
         characters, words, reading_minutes = document_stats(markdown)
         self.stats_var.set(f"{characters:,}자  ·  {words:,}단어")
         self.reading_var.set(f"읽는 시간 약 {reading_minutes}분")

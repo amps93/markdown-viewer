@@ -366,23 +366,140 @@ private func attributedMarkdown(_ source: String) -> AttributedString {
         ?? AttributedString(source)
 }
 
-private struct PreviewScrollOffsetKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
+/// 마크다운 인라인 서식을 유지하면서 검색어와 일치하는 모든 문구를 강조합니다.
+/// 검색어가 비어 있으면 기존 미리보기와 같은 AttributedString을 반환합니다.
+private func highlightedMarkdown(
+    _ source: String,
+    query: String,
+    night: Bool
+) -> AttributedString {
+    var result = attributedMarkdown(source)
+    guard !query.isEmpty else { return result }
 
-    /// 미리보기 콘텐츠의 현재 세로 위치를 하위 뷰에서 상위 뷰로 전달합니다.
-    /// 스크롤 위치 변화가 있을 때 가장 최근에 측정된 값을 사용합니다.
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
+    var searchStart = result.startIndex
+    while searchStart < result.endIndex,
+          let range = result[searchStart...].range(
+              of: query,
+              options: [.caseInsensitive, .diacriticInsensitive]
+          )
+    {
+        result[range].backgroundColor = night
+            ? NSColor.systemOrange.withAlphaComponent(0.72)
+            : NSColor.systemYellow.withAlphaComponent(0.72)
+        result[range].foregroundColor = NSColor.labelColor
+        searchStart = range.upperBound
+    }
+    return result
+}
+
+private struct SearchMatchAnchor: NSViewRepresentable {
+    let active: Bool
+
+    /// 검색 결과 블록의 위치를 나타내는 투명 AppKit 기준점을 생성합니다.
+    /// 활성 결과가 바뀌면 이 기준점을 이용해 네이티브 스크롤뷰를 이동합니다.
+    func makeNSView(context: Context) -> NSView {
+        NSView(frame: .zero)
+    }
+
+    /// 현재 검색 결과가 활성화되면 해당 블록이 보이도록 자동 스크롤합니다.
+    /// 상위 NSScrollView를 찾아 편집창과 같은 네이티브 스크롤 동작을 사용합니다.
+    func updateNSView(_ nsView: NSView, context: Context) {
+        guard active else { return }
+        DispatchQueue.main.async {
+            nsView.scrollToVisible(nsView.bounds)
+        }
     }
 }
 
-private struct PreviewContentHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
+private struct NativeVerticalScrollView<Content: View>: NSViewRepresentable {
+    let content: Content
+    let knobStyle: NSScroller.KnobStyle
 
-    /// 미리보기 전체 콘텐츠 높이를 하위 뷰에서 상위 뷰로 전달합니다.
-    /// 스크롤 표시기의 길이와 이동 범위를 계산할 때 사용합니다.
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
+    final class Coordinator {
+        private var scrollObserver: NSObjectProtocol?
+
+        /// 미리보기의 실제 스크롤 위치 변화를 감시합니다.
+        /// 위치가 움직이는 동안 네이티브 스크롤바가 확실히 표시되게 합니다.
+        func observeScrolling(in scrollView: NSScrollView) {
+            scrollView.contentView.postsBoundsChangedNotifications = true
+            scrollObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak scrollView] _ in
+                scrollView?.flashScrollers()
+            }
+        }
+
+        /// 뷰가 해제될 때 등록한 스크롤 위치 감시도 함께 정리합니다.
+        /// 테스트용 창을 반복해서 열어도 불필요한 감시가 남지 않습니다.
+        deinit {
+            if let scrollObserver {
+                NotificationCenter.default.removeObserver(scrollObserver)
+            }
+        }
+    }
+
+    /// 미리보기 내용을 macOS 네이티브 세로 스크롤 영역으로 구성합니다.
+    /// 호출부에서는 일반 SwiftUI 뷰를 클로저로 전달하면 됩니다.
+    init(
+        knobStyle: NSScroller.KnobStyle,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.knobStyle = knobStyle
+        self.content = content()
+    }
+
+    /// 네이티브 스크롤 위치 변화를 연결할 Coordinator를 생성합니다.
+    /// NSScrollView가 유지되는 동안 하나의 감시 객체를 재사용합니다.
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    /// 편집창과 같은 AppKit 오버레이 스크롤바를 가진 NSScrollView를 생성합니다.
+    /// 콘텐츠가 화면보다 길 때 스크롤 중 막대가 나타나고 이후 자동으로 숨습니다.
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.scrollerKnobStyle = knobStyle
+        scrollView.verticalScrollElasticity = .automatic
+        scrollView.horizontalScrollElasticity = .none
+
+        let hostingView = NSHostingView(rootView: content)
+        hostingView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.documentView = hostingView
+        NSLayoutConstraint.activate([
+            hostingView.leadingAnchor.constraint(
+                equalTo: scrollView.contentView.leadingAnchor
+            ),
+            hostingView.trailingAnchor.constraint(
+                equalTo: scrollView.contentView.trailingAnchor
+            ),
+            hostingView.topAnchor.constraint(
+                equalTo: scrollView.contentView.topAnchor
+            ),
+            hostingView.widthAnchor.constraint(
+                equalTo: scrollView.contentView.widthAnchor
+            ),
+        ])
+        context.coordinator.observeScrolling(in: scrollView)
+        return scrollView
+    }
+
+    /// 문서 편집이나 테마 변경 시 기존 스크롤 위치를 유지하며 내용을 갱신합니다.
+    /// NSScrollView를 다시 만들지 않아 편집창과 동일한 스크롤 동작이 이어집니다.
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let hostingView = scrollView.documentView
+            as? NSHostingView<Content>
+        else { return }
+        hostingView.rootView = content
+        hostingView.invalidateIntrinsicContentSize()
+        scrollView.scrollerKnobStyle = knobStyle
     }
 }
 
@@ -622,26 +739,26 @@ final class MarkviewApplication: NSObject, NSApplicationDelegate, NSWindowDelega
             keyEquivalent: "a"
         )
         editMenu.addItem(.separator())
-        let findItem = NSMenuItem(
-            title: "찾기 및 바꾸기…",
-            action: #selector(NSTextView.performTextFinderAction(_:)),
-            keyEquivalent: "f"
+        editMenu.addItem(
+            makeMenuItem(
+                title: "찾기 및 바꾸기…",
+                action: #selector(showFindInterface(_:)),
+                keyEquivalent: "f"
+            )
         )
-        findItem.tag = NSTextFinder.Action.showFindInterface.rawValue
-        editMenu.addItem(findItem)
-        let findNextItem = NSMenuItem(
-            title: "다음 찾기",
-            action: #selector(NSTextView.performTextFinderAction(_:)),
-            keyEquivalent: "g"
+        editMenu.addItem(
+            makeMenuItem(
+                title: "다음 찾기",
+                action: #selector(findNext(_:)),
+                keyEquivalent: "g"
+            )
         )
-        findNextItem.tag = NSTextFinder.Action.nextMatch.rawValue
-        editMenu.addItem(findNextItem)
-        let findPreviousItem = NSMenuItem(
+        let findPreviousItem = makeMenuItem(
             title: "이전 찾기",
-            action: #selector(NSTextView.performTextFinderAction(_:)),
+            action: #selector(findPrevious(_:)),
             keyEquivalent: "G"
         )
-        findPreviousItem.tag = NSTextFinder.Action.previousMatch.rawValue
+        findPreviousItem.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(findPreviousItem)
         mainMenu.addItem(editItem)
 
@@ -681,6 +798,33 @@ final class MarkviewApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         )
         item.target = self
         return item
+    }
+
+    /// 현재 화면에 맞는 찾기 인터페이스를 열도록 작업 화면에 요청합니다.
+    /// 미리보기 전용이면 미리보기 검색창을, 편집 중이면 기본 찾기·바꾸기를 엽니다.
+    @objc private func showFindInterface(_ sender: Any?) {
+        NotificationCenter.default.post(
+            name: .showMarkviewFindInterface,
+            object: nil
+        )
+    }
+
+    /// 현재 검색의 다음 결과로 이동하도록 작업 화면에 요청합니다.
+    /// 미리보기 검색과 편집기 기본 찾기가 동일한 Command+G를 공유합니다.
+    @objc private func findNext(_ sender: Any?) {
+        NotificationCenter.default.post(
+            name: .findNextInMarkview,
+            object: nil
+        )
+    }
+
+    /// 현재 검색의 이전 결과로 이동하도록 작업 화면에 요청합니다.
+    /// 미리보기 검색과 편집기 기본 찾기가 동일한 Command+Shift+G를 공유합니다.
+    @objc private func findPrevious(_ sender: Any?) {
+        NotificationCenter.default.post(
+            name: .findPreviousInMarkview,
+            object: nil
+        )
     }
 
     /// 새 문서 메뉴 동작으로 편집 내용을 비우고 창을 표시합니다.
@@ -759,6 +903,13 @@ extension Notification.Name {
     static let toggleMarkviewPreviewOnly = Notification.Name(
         "toggleMarkviewPreviewOnly"
     )
+    static let showMarkviewFindInterface = Notification.Name(
+        "showMarkviewFindInterface"
+    )
+    static let findNextInMarkview = Notification.Name("findNextInMarkview")
+    static let findPreviousInMarkview = Notification.Name(
+        "findPreviousInMarkview"
+    )
 }
 
 struct MarkviewWorkspace: View {
@@ -766,91 +917,133 @@ struct MarkviewWorkspace: View {
     @AppStorage("markview.previewTheme") private var nightPreview = false
     @AppStorage("markview.previewOnly") private var previewOnly = false
     @FocusState private var editorFocused: Bool
-    @State private var previewScrollOffset: CGFloat = 0
-    @State private var previewScrollOrigin: CGFloat?
-    @State private var previewContentHeight: CGFloat = 0
-    @State private var previewViewportHeight: CGFloat = 0
-    @State private var previewScrollbarVisible = false
-    @State private var previewScrollbarHideGeneration = 0
+    @FocusState private var previewSearchFocused: Bool
+    @State private var previewBlocks: [MarkdownBlock]
+    @State private var displayedCharacterCount: Int
+    @State private var displayedWordCount: Int
+    @State private var previewRenderGeneration = 0
+    @State private var previewSearchVisible = false
+    @State private var previewSearchQuery = ""
+    @State private var renderedPreviewSearchQuery = ""
+    @State private var activePreviewMatch = 0
+    @State private var previewSearchGeneration = 0
+
+    /// 현재 문서로 최초 미리보기와 문서 통계를 한 번 생성합니다.
+    /// 이후 입력은 짧게 지연해 여러 키 입력을 한 번의 렌더링으로 합칩니다.
+    init(store: MarkdownStore) {
+        self.store = store
+        _previewBlocks = State(
+            initialValue: parseMarkdownBlocks(store.text)
+        )
+        _displayedCharacterCount = State(initialValue: store.text.count)
+        _displayedWordCount = State(
+            initialValue: store.text.split(whereSeparator: \.isWhitespace).count
+        )
+    }
 
     private var documentTitle: String {
         store.documentTitle
     }
 
     private var wordCount: Int {
-        store.text.split(whereSeparator: \.isWhitespace).count
+        displayedWordCount
     }
 
     private var readingMinutes: Int {
         max(1, Int(ceil(Double(wordCount) / 250.0)))
     }
 
-    /// 미리보기의 새 스크롤 위치를 반영하고 표시기를 잠시 노출합니다.
-    /// 사용자가 스크롤을 멈추면 마지막 호출을 기준으로 0.7초 뒤 부드럽게 숨깁니다.
-    private func updatePreviewScrollPosition(_ newOffset: CGFloat) {
-        if previewScrollOrigin == nil {
-            previewScrollOrigin = newOffset
-            previewScrollOffset = newOffset
-            return
-        }
-
-        guard abs(newOffset - previewScrollOffset) > 0.5 else { return }
-        previewScrollOffset = newOffset
-        guard previewContentHeight > previewViewportHeight + 1 else { return }
-
-        previewScrollbarHideGeneration += 1
-        let generation = previewScrollbarHideGeneration
-        withAnimation(.easeOut(duration: 0.12)) {
-            previewScrollbarVisible = true
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-            guard generation == previewScrollbarHideGeneration else { return }
-            withAnimation(.easeInOut(duration: 0.25)) {
-                previewScrollbarVisible = false
-            }
+    private var previewMatchingBlocks: [Int] {
+        guard !renderedPreviewSearchQuery.isEmpty else { return [] }
+        return previewBlocks.indices.filter { index in
+            previewBlocks[index].text.range(
+                of: renderedPreviewSearchQuery,
+                options: [.caseInsensitive, .diacriticInsensitive]
+            ) != nil
         }
     }
 
-    /// 현재 스크롤 진행률과 콘텐츠 비율에 맞춘 자체 미리보기 스크롤 표시기를 그립니다.
-    /// macOS의 시스템 스크롤바 표시 설정과 관계없이 스크롤 중에만 나타납니다.
-    private var previewScrollbar: some View {
-        GeometryReader { geometry in
-            let trackHeight = max(geometry.size.height - 12, 1)
-            let visibleRatio = min(
-                max(previewViewportHeight / max(previewContentHeight, 1), 0),
-                1
-            )
-            let thumbHeight = min(
-                trackHeight,
-                max(42, trackHeight * visibleRatio)
-            )
-            let maximumOffset = max(
-                previewContentHeight - previewViewportHeight,
-                1
-            )
-            let origin = previewScrollOrigin ?? previewScrollOffset
-            let progress = min(
-                max((origin - previewScrollOffset) / maximumOffset, 0),
-                1
-            )
-            let travel = max(trackHeight - thumbHeight, 0)
+    /// 연속 입력이 끝난 뒤 최신 문서만 파싱해 미리보기와 통계를 갱신합니다.
+    /// 0.12초 안에 새 입력이 들어오면 이전 예약 작업은 결과를 반영하지 않습니다.
+    private func schedulePreviewRender(for markdown: String) {
+        previewRenderGeneration += 1
+        let generation = previewRenderGeneration
 
-            Capsule()
-                .fill(
-                    nightPreview
-                        ? Color.white.opacity(0.48)
-                        : Color.black.opacity(0.36)
-                )
-                .frame(width: 7, height: thumbHeight)
-                .offset(y: 6 + travel * progress)
-                .opacity(
-                    previewContentHeight > previewViewportHeight + 1
-                    && previewScrollbarVisible ? 1 : 0
-                )
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            guard generation == previewRenderGeneration else { return }
+            previewBlocks = parseMarkdownBlocks(markdown)
+            displayedCharacterCount = markdown.count
+            displayedWordCount = markdown
+                .split(whereSeparator: \.isWhitespace)
+                .count
         }
-        .frame(width: 13)
-        .padding(.trailing, 2)
-        .allowsHitTesting(false)
+    }
+
+    /// 창이 나타나는 시점의 실제 열린 문서를 미리보기에 즉시 반영합니다.
+    /// 파일 열기 이벤트가 화면 생성보다 먼저 처리돼도 기본 예제가 남지 않게 합니다.
+    private func synchronizePreviewImmediately() {
+        previewRenderGeneration += 1
+        previewBlocks = parseMarkdownBlocks(store.text)
+        displayedCharacterCount = store.text.count
+        displayedWordCount = store.text
+            .split(whereSeparator: \.isWhitespace)
+            .count
+    }
+
+    /// 편집창에 포커스를 준 뒤 macOS 기본 찾기 동작을 실행합니다.
+    /// 미리보기 전용이 아닐 때 기존 찾기 및 바꾸기 기능을 그대로 유지합니다.
+    private func performEditorFind(_ action: NSTextFinder.Action) {
+        editorFocused = true
+        DispatchQueue.main.async {
+            let sender = NSMenuItem()
+            sender.tag = action.rawValue
+            NSApp.sendAction(
+                #selector(NSTextView.performTextFinderAction(_:)),
+                to: nil,
+                from: sender
+            )
+        }
+    }
+
+    /// 미리보기 검색창을 표시하고 검색어 입력란에 포커스를 둡니다.
+    /// Command+F를 반복해 눌러도 기존 검색어와 현재 결과를 유지합니다.
+    private func showPreviewSearch() {
+        previewSearchVisible = true
+        DispatchQueue.main.async {
+            previewSearchFocused = true
+        }
+    }
+
+    /// 미리보기 검색 결과를 앞이나 뒤로 순환하며 활성 결과를 변경합니다.
+    /// 결과가 끝에 도달하면 반대쪽 끝으로 이어서 탐색합니다.
+    private func movePreviewMatch(by offset: Int) {
+        let count = previewMatchingBlocks.count
+        guard count > 0 else { return }
+        activePreviewMatch = (activePreviewMatch + offset + count) % count
+    }
+
+    /// 검색어 연속 입력이 멈춘 뒤 최신 검색어만 미리보기에 적용합니다.
+    /// 긴 문서에서 키를 누를 때마다 전체 강조 화면을 다시 만드는 렉을 방지합니다.
+    private func schedulePreviewSearch(for query: String) {
+        previewSearchGeneration += 1
+        let generation = previewSearchGeneration
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            guard generation == previewSearchGeneration else { return }
+            renderedPreviewSearchQuery = query
+            activePreviewMatch = 0
+        }
+    }
+
+    /// 미리보기 검색창을 닫고 검색 강조 및 예약 작업을 모두 초기화합니다.
+    /// 편집 화면으로 돌아간 뒤에도 숨은 검색 렌더링이 성능을 쓰지 않게 합니다.
+    private func closePreviewSearch() {
+        previewSearchGeneration += 1
+        previewSearchVisible = false
+        previewSearchFocused = false
+        previewSearchQuery = ""
+        renderedPreviewSearchQuery = ""
+        activePreviewMatch = 0
     }
 
     var body: some View {
@@ -869,6 +1062,20 @@ struct MarkviewWorkspace: View {
             }
         }
         .background(Color(hex: 0x112829))
+        .onAppear {
+            synchronizePreviewImmediately()
+        }
+        .onChange(of: store.text) { updatedText in
+            schedulePreviewRender(for: updatedText)
+        }
+        .onChange(of: previewSearchQuery) { _ in
+            schedulePreviewSearch(for: previewSearchQuery)
+        }
+        .onChange(of: previewOnly) { enabled in
+            if !enabled {
+                closePreviewSearch()
+            }
+        }
         .onReceive(
             NotificationCenter.default.publisher(for: .focusMarkviewEditor)
         ) { _ in
@@ -881,7 +1088,39 @@ struct MarkviewWorkspace: View {
             )
         ) { _ in
             previewOnly.toggle()
-            previewScrollOrigin = nil
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: .showMarkviewFindInterface
+            )
+        ) { _ in
+            if previewOnly {
+                showPreviewSearch()
+            } else {
+                performEditorFind(.showFindInterface)
+            }
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: .findNextInMarkview)
+        ) { _ in
+            if previewOnly {
+                showPreviewSearch()
+                movePreviewMatch(by: 1)
+            } else {
+                performEditorFind(.nextMatch)
+            }
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: .findPreviousInMarkview
+            )
+        ) { _ in
+            if previewOnly {
+                showPreviewSearch()
+                movePreviewMatch(by: -1)
+            } else {
+                performEditorFind(.previousMatch)
+            }
         }
     }
 
@@ -984,7 +1223,7 @@ struct MarkviewWorkspace: View {
                     .frame(width: 6, height: 6)
                 Text("Markdown")
                 Spacer()
-                Text("\(store.text.count.formatted())자")
+                Text("\(displayedCharacterCount.formatted())자")
                 Text("·")
                 Text("\(wordCount.formatted())단어")
             }
@@ -1004,6 +1243,11 @@ struct MarkviewWorkspace: View {
         let foreground = nightPreview
             ? Color(hex: 0xB9C9C5)
             : Color(hex: 0x293D3D)
+        let matchingBlocks = previewMatchingBlocks
+        let activeBlockIndex = matchingBlocks.indices
+            .contains(activePreviewMatch)
+            ? matchingBlocks[activePreviewMatch]
+            : nil
 
         return VStack(spacing: 0) {
             PaneHeader(
@@ -1012,58 +1256,33 @@ struct MarkviewWorkspace: View {
                 dark: nightPreview
             )
 
-            GeometryReader { viewport in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
-                        ForEach(
-                            Array(parseMarkdownBlocks(store.text).enumerated()),
-                            id: \.offset
-                        ) { _, block in
-                            PreviewBlock(block: block, night: nightPreview)
-                        }
-                    }
-                    .frame(
-                        maxWidth: previewOnly ? 920 : .infinity,
-                        alignment: .leading
-                    )
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 58)
-                    .padding(.vertical, 44)
-                    .background {
-                        GeometryReader { content in
-                            Color.clear.preference(
-                                key: PreviewContentHeightKey.self,
-                                value: content.size.height
-                            )
-                        }
-                    }
-                    .background {
-                        GeometryReader { position in
-                            Color.clear.preference(
-                                key: PreviewScrollOffsetKey.self,
-                                value: position.frame(
-                                    in: .named("markviewPreviewScroll")
-                                ).minY
-                            )
-                        }
+            if previewSearchVisible {
+                previewSearchBar
+            }
+
+            NativeVerticalScrollView(
+                knobStyle: nightPreview ? .light : .dark
+            ) {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    ForEach(
+                        Array(previewBlocks.enumerated()),
+                        id: \.offset
+                    ) { blockIndex, block in
+                        PreviewBlock(
+                            block: block,
+                            night: nightPreview,
+                            searchQuery: renderedPreviewSearchQuery,
+                            searchActive: blockIndex == activeBlockIndex
+                        )
                     }
                 }
-                .coordinateSpace(name: "markviewPreviewScroll")
-                .onAppear {
-                    previewViewportHeight = viewport.size.height
-                }
-                .onChange(of: viewport.size.height) { newHeight in
-                    previewViewportHeight = newHeight
-                }
-                .onPreferenceChange(PreviewContentHeightKey.self) { height in
-                    previewContentHeight = height
-                }
-                .onPreferenceChange(PreviewScrollOffsetKey.self) { offset in
-                    updatePreviewScrollPosition(offset)
-                }
-                .overlay(alignment: .topTrailing) {
-                    previewScrollbar
-                }
+                .frame(
+                    maxWidth: previewOnly ? 920 : .infinity,
+                    alignment: .leading
+                )
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 58)
+                .padding(.vertical, 44)
             }
             .background(background)
 
@@ -1083,6 +1302,62 @@ struct MarkviewWorkspace: View {
             )
         }
         .background(background)
+    }
+
+    private var previewSearchBar: some View {
+        let matchingBlocks = previewMatchingBlocks
+
+        return HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(
+                    nightPreview ? Color.white.opacity(0.55) : Color.black.opacity(0.5)
+                )
+            TextField("미리보기에서 찾기", text: $previewSearchQuery)
+                .textFieldStyle(.plain)
+                .focused($previewSearchFocused)
+                .onSubmit {
+                    movePreviewMatch(by: 1)
+                }
+            Text(
+                matchingBlocks.isEmpty
+                    ? "결과 없음"
+                    : "\(activePreviewMatch + 1)/\(matchingBlocks.count)"
+            )
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(
+                nightPreview ? Color.white.opacity(0.55) : Color.black.opacity(0.5)
+            )
+            Button {
+                movePreviewMatch(by: -1)
+            } label: {
+                Image(systemName: "chevron.up")
+            }
+            .buttonStyle(.plain)
+            .disabled(matchingBlocks.isEmpty)
+            Button {
+                movePreviewMatch(by: 1)
+            } label: {
+                Image(systemName: "chevron.down")
+            }
+            .buttonStyle(.plain)
+            .disabled(matchingBlocks.isEmpty)
+            Button {
+                closePreviewSearch()
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 42)
+        .background(
+            nightPreview
+                ? Color(hex: 0x193334)
+                : Color(hex: 0xEEEEE7)
+        )
+        .onExitCommand {
+            closePreviewSearch()
+        }
     }
 }
 
@@ -1134,6 +1409,8 @@ struct PaneHeader: View {
 struct PreviewBlock: View {
     let block: MarkdownBlock
     let night: Bool
+    let searchQuery: String
+    let searchActive: Bool
 
     private var ink: Color {
         night ? Color(hex: 0xB9C9C5) : Color(hex: 0x293D3D)
@@ -1144,10 +1421,17 @@ struct PreviewBlock: View {
     }
 
     var body: some View {
-        switch block.kind {
+        Group {
+            switch block.kind {
         case let .heading(level):
             VStack(alignment: .leading, spacing: 14) {
-                Text(attributedMarkdown(block.text))
+                Text(
+                    highlightedMarkdown(
+                        block.text,
+                        query: searchQuery,
+                        night: night
+                    )
+                )
                     .font(
                         .system(
                             size: level == 1 ? 34 : level == 2 ? 23 : 18,
@@ -1164,14 +1448,26 @@ struct PreviewBlock: View {
             .padding(.top, level == 1 ? 0 : 12)
 
         case .paragraph:
-            Text(attributedMarkdown(block.text))
+            Text(
+                highlightedMarkdown(
+                    block.text,
+                    query: searchQuery,
+                    night: night
+                )
+            )
                 .font(.system(size: 14))
                 .lineSpacing(7)
                 .foregroundStyle(ink)
                 .textSelection(.enabled)
 
         case .quote:
-            Text(attributedMarkdown(block.text))
+            Text(
+                highlightedMarkdown(
+                    block.text,
+                    query: searchQuery,
+                    night: night
+                )
+            )
                 .font(.system(size: 14).italic())
                 .lineSpacing(6)
                 .foregroundStyle(ink.opacity(0.78))
@@ -1213,7 +1509,13 @@ struct PreviewBlock: View {
                         .foregroundStyle(.white.opacity(0.42))
                 }
                 ScrollView(.horizontal) {
-                    Text(block.text)
+                    Text(
+                        highlightedMarkdown(
+                            block.text,
+                            query: searchQuery,
+                            night: true
+                        )
+                    )
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(Color(hex: 0xD9E6E2))
                         .textSelection(.enabled)
@@ -1227,7 +1529,13 @@ struct PreviewBlock: View {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(marker)
                     .foregroundStyle(Color(hex: 0xFF6947))
-                Text(attributedMarkdown(block.text))
+                Text(
+                    highlightedMarkdown(
+                        block.text,
+                        query: searchQuery,
+                        night: night
+                    )
+                )
                     .foregroundStyle(ink)
             }
             .font(.system(size: 14))
@@ -1242,14 +1550,26 @@ struct PreviewBlock: View {
                 .foregroundStyle(
                     checked ? Color(hex: 0x27AD85) : ink.opacity(0.5)
                 )
-                Text(attributedMarkdown(block.text))
+                Text(
+                    highlightedMarkdown(
+                        block.text,
+                        query: searchQuery,
+                        night: night
+                    )
+                )
                     .foregroundStyle(ink)
             }
             .font(.system(size: 14))
 
         case .table:
             ScrollView(.horizontal) {
-                Text(block.text)
+                Text(
+                    highlightedMarkdown(
+                        block.text,
+                        query: searchQuery,
+                        night: night
+                    )
+                )
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(ink)
                     .textSelection(.enabled)
@@ -1265,6 +1585,10 @@ struct PreviewBlock: View {
                 .fill(ink.opacity(0.18))
                 .frame(height: 1)
                 .padding(.vertical, 12)
+            }
+        }
+        .background {
+            SearchMatchAnchor(active: searchActive)
         }
     }
 }
