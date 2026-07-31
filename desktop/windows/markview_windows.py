@@ -45,7 +45,7 @@ from typing import List, Optional, Sequence, Tuple
 
 
 APP_NAME = "마크뷰"
-APP_VERSION = "2.2.5"
+APP_VERSION = "2.2.6"
 
 COLORS = {
     "top": "#112829",
@@ -352,6 +352,9 @@ class MarkviewApp:
         self.find_preview_mode = False
         self.find_var = StringVar()
         self.replace_var = StringVar()
+        self.find_status_var = StringVar(value="")
+        self.editor_wrap = True
+        self.content_zoom = 0
         appdata = Path(
             os.environ.get(
                 "APPDATA",
@@ -377,6 +380,7 @@ class MarkviewApp:
         self._build_workspace()
         self._bind_shortcuts()
         self.title_var.trace("w", self._on_title_change)
+        self.find_var.trace_add("write", self._on_find_query_change)
         self._restore_session()
         self._schedule_render()
 
@@ -474,6 +478,11 @@ class MarkviewApp:
             command=self.find_next,
             accelerator="F3",
         )
+        edit_menu.add_command(
+            label="이전 찾기",
+            command=self.find_previous,
+            accelerator="Shift+F3",
+        )
         menubar.add_cascade(label="편집", menu=edit_menu)
 
         view_menu = Menu(menubar, tearoff=False)
@@ -491,6 +500,27 @@ class MarkviewApp:
             label="편집기에 포커스",
             command=self.focus_editor,
             accelerator="Ctrl+1",
+        )
+        view_menu.add_separator()
+        view_menu.add_command(
+            label="편집기 줄바꿈 전환",
+            command=self.toggle_editor_wrap,
+            accelerator="Ctrl+Alt+W",
+        )
+        view_menu.add_command(
+            label="글자 크게",
+            command=lambda: self.adjust_content_zoom(1),
+            accelerator="Ctrl++",
+        )
+        view_menu.add_command(
+            label="글자 작게",
+            command=lambda: self.adjust_content_zoom(-1),
+            accelerator="Ctrl+-",
+        )
+        view_menu.add_command(
+            label="글자 크기 초기화",
+            command=self.reset_content_zoom,
+            accelerator="Ctrl+0",
         )
         menubar.add_cascade(label="보기", menu=view_menu)
         self.root.configure(menu=menubar)
@@ -661,10 +691,10 @@ class MarkviewApp:
         editor_frame = Frame(pane, background=COLORS["editor"])
         editor_frame.pack(fill=BOTH, expand=True)
         editor_scroll = Scrollbar(editor_frame, orient=VERTICAL)
-        editor_xscroll = Scrollbar(editor_frame, orient=HORIZONTAL)
+        self.editor_xscroll = Scrollbar(editor_frame, orient=HORIZONTAL)
         self.editor = Text(
             editor_frame,
-            wrap="none",
+            wrap=WORD,
             undo=True,
             maxundo=-1,
             autoseparators=True,
@@ -681,13 +711,12 @@ class MarkviewApp:
             spacing1=2,
             spacing3=2,
             yscrollcommand=editor_scroll.set,
-            xscrollcommand=editor_xscroll.set,
+            xscrollcommand=self.editor_xscroll.set,
             tabs=("2c",),
         )
         editor_scroll.configure(command=self.editor.yview)
-        editor_xscroll.configure(command=self.editor.xview)
+        self.editor_xscroll.configure(command=self.editor.xview)
         editor_scroll.pack(side=RIGHT, fill="y")
-        editor_xscroll.pack(side=BOTTOM, fill="x")
         self.editor.pack(side=LEFT, fill=BOTH, expand=True)
         self.editor.bind("<<Modified>>", self._on_editor_modified)
         self.editor.bind("<Tab>", self._insert_spaces)
@@ -936,9 +965,16 @@ class MarkviewApp:
         self.root.bind_all("<Control-Shift-S>", self._shortcut_save_as)
         self.root.bind_all("<Control-f>", self._shortcut_find)
         self.root.bind_all("<F3>", self._shortcut_find_next)
+        self.root.bind_all("<Shift-F3>", self._shortcut_find_previous)
         self.root.bind_all("<Control-d>", self._shortcut_theme)
         self.root.bind_all("<Control-Key-2>", self._shortcut_preview_only)
         self.root.bind_all("<Control-Key-1>", self._shortcut_focus)
+        self.root.bind_all("<Control-Alt-w>", self._shortcut_wrap)
+        self.root.bind_all("<Control-plus>", self._shortcut_zoom_in)
+        self.root.bind_all("<Control-equal>", self._shortcut_zoom_in)
+        self.root.bind_all("<Control-minus>", self._shortcut_zoom_out)
+        self.root.bind_all("<Control-Key-0>", self._shortcut_zoom_reset)
+        self.root.bind_all("<Control-MouseWheel>", self._shortcut_mouse_zoom)
 
     def _shortcut_new(self, _event: Event) -> str:
         """Ctrl+N 입력을 새 문서 명령으로 전달합니다."""
@@ -976,6 +1012,12 @@ class MarkviewApp:
         self.find_next()
         return "break"
 
+    def _shortcut_find_previous(self, _event: Event) -> str:
+        """Shift+F3 입력으로 현재 검색어의 이전 위치를 선택합니다."""
+
+        self.find_previous()
+        return "break"
+
     def _shortcut_theme(self, _event: Event) -> str:
         """Ctrl+D 입력을 미리보기 테마 전환으로 전달합니다."""
 
@@ -992,6 +1034,36 @@ class MarkviewApp:
         """Ctrl+1 입력을 편집 화면 복원과 포커스 명령으로 전달합니다."""
 
         self.focus_editor()
+        return "break"
+
+    def _shortcut_wrap(self, _event: Event) -> str:
+        """Ctrl+Alt+W 입력으로 편집기 자동 줄바꿈을 전환합니다."""
+
+        self.toggle_editor_wrap()
+        return "break"
+
+    def _shortcut_zoom_in(self, _event: Event) -> str:
+        """Ctrl+더하기 입력으로 편집기와 미리보기 글자를 확대합니다."""
+
+        self.adjust_content_zoom(1)
+        return "break"
+
+    def _shortcut_zoom_out(self, _event: Event) -> str:
+        """Ctrl+빼기 입력으로 편집기와 미리보기 글자를 축소합니다."""
+
+        self.adjust_content_zoom(-1)
+        return "break"
+
+    def _shortcut_zoom_reset(self, _event: Event) -> str:
+        """Ctrl+0 입력으로 편집기와 미리보기 글자 크기를 초기화합니다."""
+
+        self.reset_content_zoom()
+        return "break"
+
+    def _shortcut_mouse_zoom(self, event: Event) -> str:
+        """Ctrl+마우스 휠 입력 방향에 따라 문서 글자 크기를 조절합니다."""
+
+        self.adjust_content_zoom(1 if event.delta > 0 else -1)
         return "break"
 
     def _insert_spaces(self, _event: Event) -> str:
@@ -1056,15 +1128,30 @@ class MarkviewApp:
                 row=1, column=1, columnspan=3, sticky="ew", pady=4
             )
         Button(body, text="다음 찾기", command=self.find_next).grid(
+            row=button_row, column=2, padx=3, pady=(10, 0)
+        )
+        Button(body, text="이전 찾기", command=self.find_previous).grid(
             row=button_row, column=1, padx=3, pady=(10, 0)
         )
         if not self.find_preview_mode:
             Button(body, text="바꾸기", command=self.replace_current).grid(
-                row=button_row, column=2, padx=3, pady=(10, 0)
+                row=button_row + 1, column=1, padx=3, pady=(7, 0)
             )
             Button(body, text="모두 바꾸기", command=self.replace_all).grid(
-                row=button_row, column=3, padx=3, pady=(10, 0)
+                row=button_row + 1, column=2, padx=3, pady=(7, 0)
             )
+        Label(
+            body,
+            textvariable=self.find_status_var,
+            anchor="e",
+            foreground=COLORS["muted"],
+        ).grid(
+            row=button_row + (2 if not self.find_preview_mode else 1),
+            column=1,
+            columnspan=2,
+            sticky="e",
+            pady=(7, 0),
+        )
         find_entry.bind("<Return>", lambda _event: self.find_next())
         find_entry.focus_set()
 
@@ -1074,6 +1161,7 @@ class MarkviewApp:
         if self.find_window is not None:
             self.find_window.destroy()
         self.find_window = None
+        self.find_status_var.set("")
         self.preview.tag_remove("preview_find_all", "1.0", END)
         self.preview.tag_remove("preview_find_current", "1.0", END)
         if self.preview_only:
@@ -1095,13 +1183,24 @@ class MarkviewApp:
             return False
         if self.find_preview_mode:
             return self._find_next_in_preview(needle)
+        self._update_editor_find_status(needle)
         try:
             start = self.editor.index("sel.last")
         except Exception:
             start = self.editor.index("insert")
-        position = self.editor.search(needle, start, stopindex=END)
+        position = self.editor.search(
+            needle,
+            start,
+            stopindex=END,
+            nocase=True,
+        )
         if not position:
-            position = self.editor.search(needle, "1.0", stopindex=start)
+            position = self.editor.search(
+                needle,
+                "1.0",
+                stopindex=start,
+                nocase=True,
+            )
         if not position:
             self.root.bell()
             return False
@@ -1112,6 +1211,64 @@ class MarkviewApp:
         self.editor.see(position)
         self.editor.focus_set()
         return True
+
+    def find_previous(self) -> bool:
+        """현재 검색어의 이전 위치를 찾아 선택하고 화면에 표시합니다.
+
+        문서 처음 이전에는 마지막 결과로 순환하며 편집기와 미리보기
+        검색 모드에서 동일한 Shift+F3 동작을 제공합니다.
+        """
+
+        if self.find_window is None:
+            self.find_preview_mode = self.preview_only
+        needle = self.find_var.get()
+        if not needle:
+            return False
+        if self.find_preview_mode:
+            return self._find_previous_in_preview(needle)
+        self._update_editor_find_status(needle)
+        try:
+            start = self.editor.index("sel.first")
+        except Exception:
+            start = self.editor.index("insert")
+        position = self.editor.search(
+            needle,
+            start,
+            stopindex="1.0",
+            backwards=True,
+            nocase=True,
+        )
+        if not position:
+            position = self.editor.search(
+                needle,
+                END,
+                stopindex=start,
+                backwards=True,
+                nocase=True,
+            )
+        if not position:
+            self.root.bell()
+            return False
+        end = f"{position}+{len(needle)}c"
+        self.editor.tag_remove("sel", "1.0", END)
+        self.editor.tag_add("sel", position, end)
+        self.editor.mark_set("insert", position)
+        self.editor.see(position)
+        self.editor.focus_set()
+        return True
+
+    def _update_editor_find_status(self, needle: str) -> None:
+        """편집기 전체의 검색 결과 개수를 찾아 검색창에 표시합니다.
+
+        대소문자를 구분하지 않은 단순 문자열 개수를 사용해 다음·이전
+        이동 전에 사용자가 전체 결과 규모를 바로 알 수 있게 합니다.
+        """
+
+        document = self.editor.get("1.0", "end-1c")
+        count = document.casefold().count(needle.casefold()) if needle else 0
+        self.find_status_var.set(
+            f"{count:,}개 결과" if count else ("결과 없음" if needle else "")
+        )
 
     def _highlight_preview_matches(self, needle: str) -> int:
         """미리보기에서 검색어와 일치하는 모든 문구를 강조합니다.
@@ -1138,6 +1295,7 @@ class MarkviewApp:
             self.preview.tag_add("preview_find_all", position, end)
             position = end
             count += 1
+        self.find_status_var.set(f"{count:,}개 결과")
         return count
 
     def _find_next_in_preview(self, needle: str) -> bool:
@@ -1174,6 +1332,60 @@ class MarkviewApp:
         self.preview.tag_raise("preview_find_current")
         self.preview.see(position)
         return True
+
+    def _find_previous_in_preview(self, needle: str) -> bool:
+        """미리보기 검색의 이전 결과를 강조하고 화면 안으로 이동합니다.
+
+        첫 결과 이전에는 문서 마지막으로 순환하며 모든 일치 강조는
+        유지하고 현재 결과만 코랄색 태그로 구분합니다.
+        """
+
+        if self._highlight_preview_matches(needle) == 0:
+            self.preview.tag_remove("preview_find_current", "1.0", END)
+            self.root.bell()
+            return False
+        current_ranges = self.preview.tag_ranges("preview_find_current")
+        start = current_ranges[0] if current_ranges else END
+        position = self.preview.search(
+            needle,
+            start,
+            stopindex="1.0",
+            backwards=True,
+            nocase=True,
+        )
+        if not position:
+            position = self.preview.search(
+                needle,
+                END,
+                stopindex="1.0",
+                backwards=True,
+                nocase=True,
+            )
+        if not position:
+            return False
+        end = f"{position}+{len(needle)}c"
+        self.preview.tag_remove("preview_find_current", "1.0", END)
+        self.preview.tag_add("preview_find_current", position, end)
+        self.preview.tag_raise("preview_find_current")
+        self.preview.see(position)
+        return True
+
+    def _on_find_query_change(self, *_args) -> None:
+        """미리보기 검색어가 바뀌면 일치 강조와 결과 개수를 즉시 갱신합니다.
+
+        편집기 찾기 및 바꾸기 모드에서는 입력 포커스를 방해하지 않도록
+        자동 선택하지 않고 사용자가 Enter나 F3을 눌렀을 때 이동합니다.
+        """
+
+        if self.find_window is None or not self.find_window.winfo_exists():
+            return
+        if not self.find_preview_mode:
+            self._update_editor_find_status(self.find_var.get())
+            return
+        self.preview.tag_remove("preview_find_current", "1.0", END)
+        count = self._highlight_preview_matches(self.find_var.get())
+        if count == 0:
+            self.find_status_var.set("결과 없음" if self.find_var.get() else "")
 
     def replace_current(self) -> None:
         """현재 선택 영역이 검색어와 같으면 바꾼 뒤 다음 결과를 찾습니다."""
@@ -1216,7 +1428,19 @@ class MarkviewApp:
 
         self.dirty = True
         self.save_state_var.set("저장 중…")
+        self._update_window_title()
         self._schedule_autosave()
+
+    def _update_window_title(self) -> None:
+        """현재 문서명과 저장되지 않은 변경 상태를 창 제목에 반영합니다.
+
+        변경 내용이 있으면 문서명 앞에 별표를 표시해 창을 전환한
+        상태에서도 저장 필요 여부를 쉽게 확인할 수 있게 합니다.
+        """
+
+        marker = "* " if self.dirty else ""
+        title = self.title_var.get().strip() or "제목 없는 문서"
+        self.root.title(f"{marker}{title} — {APP_NAME}")
 
     def _on_editor_modified(self, _event: Event) -> None:
         """본문 변경을 감지해 렌더링과 자동 저장을 예약합니다."""
@@ -1226,6 +1450,7 @@ class MarkviewApp:
         self.editor.edit_modified(False)
         self.dirty = True
         self.save_state_var.set("저장 중…")
+        self._update_window_title()
         self._schedule_render()
         self._schedule_autosave()
 
@@ -1432,6 +1657,7 @@ class MarkviewApp:
         self.editor.edit_modified(False)
         self.dirty = False
         self.save_state_var.set("✓ 자동 저장됨")
+        self._update_window_title()
         self._apply_preview_mode()
 
     def _confirm_replace(self) -> bool:
@@ -1465,6 +1691,7 @@ class MarkviewApp:
         self.editor.edit_modified(False)
         self.dirty = False
         self.save_state_var.set("새 문서")
+        self._update_window_title()
         self._schedule_render()
         self.focus_editor()
 
@@ -1527,6 +1754,7 @@ class MarkviewApp:
         self.editor.edit_modified(False)
         self.dirty = False
         self.save_state_var.set("✓ 불러옴")
+        self._update_window_title()
         self._schedule_render()
         self._schedule_autosave()
 
@@ -1575,6 +1803,7 @@ class MarkviewApp:
             return False
         self.dirty = False
         self.save_state_var.set("✓ 파일에 저장됨")
+        self._update_window_title()
         self._schedule_autosave()
         return True
 
@@ -1655,6 +1884,66 @@ class MarkviewApp:
             self._apply_preview_mode()
             self._schedule_autosave()
         self.editor.focus_set()
+
+    def toggle_editor_wrap(self) -> None:
+        """편집기의 자동 줄바꿈과 가로 스크롤 표시를 함께 전환합니다.
+
+        긴 문장을 창 폭에 맞춰 읽을 때는 줄바꿈을 사용하고 원문 한 줄을
+        유지해야 할 때는 가로 스크롤 방식으로 즉시 바꿀 수 있습니다.
+        """
+
+        self.editor_wrap = not self.editor_wrap
+        if self.editor_wrap:
+            self.editor.configure(wrap=WORD)
+            self.editor_xscroll.pack_forget()
+        else:
+            self.editor.configure(wrap="none")
+            self.editor_xscroll.pack(side=BOTTOM, fill="x")
+        self.save_state_var.set(
+            "편집기 줄바꿈 켜짐"
+            if self.editor_wrap
+            else "편집기 줄바꿈 꺼짐"
+        )
+
+    def adjust_content_zoom(self, amount: int) -> None:
+        """편집기와 미리보기의 문서 글자 크기를 한 단계 조절합니다.
+
+        -3단계부터 +6단계 사이로 제한해 화면이 지나치게 작거나 커지는
+        것을 막고 변경 즉시 모든 마크다운 서식에 반영합니다.
+        """
+
+        next_zoom = max(-3, min(6, self.content_zoom + amount))
+        if next_zoom == self.content_zoom:
+            self.root.bell()
+            return
+        self.content_zoom = next_zoom
+        self._apply_content_zoom()
+
+    def reset_content_zoom(self) -> None:
+        """편집기와 미리보기 문서 글자 크기를 기본 단계로 되돌립니다."""
+
+        self.content_zoom = 0
+        self._apply_content_zoom()
+
+    def _apply_content_zoom(self) -> None:
+        """현재 확대 단계를 관련 글꼴 객체와 미리보기 태그에 적용합니다.
+
+        Tk 글꼴 객체를 재사용해 문서 내용을 다시 만들지 않고 화면의
+        편집기, 제목, 본문, 코드 글자 크기를 한 번에 갱신합니다.
+        """
+
+        zoom = self.content_zoom
+        self.font_title.configure(size=max(14, 25 + zoom * 2))
+        self.font_h2.configure(size=max(12, 18 + zoom))
+        self.font_h3.configure(size=max(10, 14 + zoom))
+        self.font_bold.configure(size=max(9, 12 + zoom))
+        self.font_italic.configure(size=max(9, 12 + zoom))
+        self.font_strike.configure(size=max(9, 12 + zoom))
+        self.font_body.configure(size=max(9, 12 + zoom))
+        self.font_mono.configure(size=max(8, 11 + zoom))
+        self.font_code.configure(size=max(8, 10 + zoom))
+        self._configure_preview_tags()
+        self.save_state_var.set(f"문서 글자 크기 {100 + zoom * 10}%")
 
     def close(self) -> None:
         """저장 여부를 확인하고 자동 복구 세션을 기록한 뒤 창을 닫습니다."""
