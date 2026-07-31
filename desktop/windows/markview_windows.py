@@ -32,6 +32,7 @@ from tkinter import (
     Label,
     Menu,
     PanedWindow,
+    PhotoImage,
     Scrollbar,
     StringVar,
     Text,
@@ -45,7 +46,7 @@ from typing import List, Optional, Sequence, Tuple
 
 
 APP_NAME = "마크뷰"
-APP_VERSION = "2.2.6"
+APP_VERSION = "2.2.7"
 
 COLORS = {
     "top": "#112829",
@@ -387,9 +388,18 @@ class MarkviewApp:
     def _configure_window_icon(self) -> None:
         """창과 작업 표시줄에 Windows용 마크뷰 아이콘을 적용합니다.
 
-        개발 환경에 아이콘이 없거나 Tk가 형식을 읽지 못해도 앱 실행은
-        계속되도록 오류를 무시합니다.
+        PNG는 Tk 창과 상단 브랜드 영역에 사용하고 ICO는 Windows 기본
+        창 아이콘으로 함께 적용하며, 일부 형식을 읽지 못해도 실행합니다.
         """
+
+        self.window_icon_image = None
+        logo_path = resource_path("assets/Markview.png")
+        if logo_path.exists():
+            try:
+                self.window_icon_image = PhotoImage(file=str(logo_path))
+                self.root.iconphoto(True, self.window_icon_image)
+            except Exception:
+                self.window_icon_image = None
 
         icon_path = resource_path("assets/Markview.ico")
         if not icon_path.exists():
@@ -573,14 +583,26 @@ class MarkviewApp:
 
         brand_area = Frame(toolbar, background=COLORS["top"])
         brand_area.pack(side=LEFT, padx=(22, 14), fill="y")
-        Label(
-            brand_area,
-            text="M↘",
-            width=3,
-            background=COLORS["coral"],
-            foreground="#ffffff",
-            font=font.Font(family="Helvetica", size=16, weight="bold"),
-        ).pack(side=LEFT, pady=20)
+        if self.window_icon_image is not None:
+            Label(
+                brand_area,
+                image=self.window_icon_image,
+                background=COLORS["top"],
+                borderwidth=0,
+            ).pack(side=LEFT, pady=14)
+        else:
+            Label(
+                brand_area,
+                text="M",
+                width=3,
+                background=COLORS["coral"],
+                foreground="#ffffff",
+                font=font.Font(
+                    family="Helvetica",
+                    size=16,
+                    weight="bold",
+                ),
+            ).pack(side=LEFT, pady=20)
         Label(
             brand_area,
             text="마크뷰",
@@ -593,8 +615,9 @@ class MarkviewApp:
 
         actions = Frame(toolbar, background=COLORS["top"])
         actions.pack(side=RIGHT, padx=18)
-        self._make_button(actions, "◐", self.toggle_preview_theme, width=2).pack(
-            side=LEFT, padx=4
+        self._make_button(actions, "테마", self.toggle_preview_theme).pack(
+            side=LEFT,
+            padx=4,
         )
         self.preview_mode_button = self._make_button(
             actions,

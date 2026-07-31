@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-        filevers=(2, 2, 6, 0),
-        prodvers=(2, 2, 6, 0),
+        filevers=(2, 2, 7, 0),
+        prodvers=(2, 2, 7, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'Markview'),
           StringStruct('FileDescription', '마크뷰 마크다운 편집기'),
-          StringStruct('FileVersion', '2.2.6'),
+          StringStruct('FileVersion', '2.2.7'),
           StringStruct('InternalName', 'Markview'),
           StringStruct('LegalCopyright', 'Copyright © 2026 Markview'),
           StringStruct('OriginalFilename', 'Markview.exe'),
           StringStruct('ProductName', '마크뷰'),
-          StringStruct('ProductVersion', '2.2.6')
+          StringStruct('ProductVersion', '2.2.7')
         ]
       )
     ]),

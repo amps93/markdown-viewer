@@ -24,6 +24,7 @@ def project_paths() -> dict[str, Path]:
         "root": root,
         "source": root / "desktop" / "windows" / "markview_windows.py",
         "icon": root / "desktop" / "windows" / "assets" / "Markview.ico",
+        "logo": root / "desktop" / "windows" / "assets" / "Markview.png",
         "version": root / "desktop" / "windows" / "version_info.txt",
         "installer": root / "desktop" / "windows" / "installer.iss",
         "release": root / "release" / "windows",
@@ -51,7 +52,7 @@ def validate_configuration(paths: dict[str, Path]) -> None:
     Windows 빌드 머신에 가기 전에 구성 오류를 알려줍니다.
     """
 
-    required = ("source", "icon", "version", "installer")
+    required = ("source", "icon", "logo", "version", "installer")
     missing = [str(paths[name]) for name in required if not paths[name].exists()]
     if missing:
         raise FileNotFoundError("필수 Windows 빌드 파일 누락:\n" + "\n".join(missing))
@@ -102,7 +103,8 @@ def build_executable(paths: dict[str, Path]) -> Path:
     work = paths["work"]
     release.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
-    add_data = f"{paths['icon']}{os.pathsep}assets"
+    icon_data = f"{paths['icon']}{os.pathsep}assets"
+    logo_data = f"{paths['logo']}{os.pathsep}assets"
     subprocess.run(
         [
             sys.executable,
@@ -119,7 +121,9 @@ def build_executable(paths: dict[str, Path]) -> Path:
             "--version-file",
             str(paths["version"]),
             "--add-data",
-            add_data,
+            icon_data,
+            "--add-data",
+            logo_data,
             "--distpath",
             str(release),
             "--workpath",
