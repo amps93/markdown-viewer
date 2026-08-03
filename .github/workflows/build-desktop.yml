@@ -58,6 +58,23 @@ jobs:
       - name: Build executable and installer
         run: python scripts/build_windows_app.py
 
+      - name: Scan Windows artifacts with Microsoft Defender
+        shell: pwsh
+        run: |
+          if (Get-Command Start-MpScan -ErrorAction SilentlyContinue) {
+            $scanPath = Resolve-Path "release/windows"
+            Start-MpScan -ScanType CustomScan -ScanPath $scanPath
+            $escapedPath = [regex]::Escape($scanPath.Path)
+            $threats = Get-MpThreatDetection -ErrorAction SilentlyContinue |
+              Where-Object { ($_.Resources -join " ") -match $escapedPath }
+            if ($threats) {
+              $threats | Format-List
+              throw "Microsoft Defender detected a threat in Windows artifacts."
+            }
+          } else {
+            Write-Host "Microsoft Defender scan command is unavailable on this runner."
+          }
+
       - name: Smoke-test installer and file association
         shell: pwsh
         run: |
@@ -85,7 +102,7 @@ jobs:
           name: markview-windows
           path: |
             release/windows/마크뷰-Windows-Setup.exe
-            release/windows/Markview.exe
+            release/windows/Markview-Windows-Portable.zip
           if-no-files-found: error
 
   release:

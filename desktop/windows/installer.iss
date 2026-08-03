@@ -1,5 +1,5 @@
 ﻿#define MyAppName "마크뷰"
-#define MyAppVersion "2.2.8"
+#define MyAppVersion "2.2.9"
 #define MyAppPublisher "Markview"
 #define MyAppExeName "Markview.exe"
 
@@ -31,7 +31,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "바탕 화면에 바로가기 만들기"; GroupDescription: "추가 아이콘:"
 
 [Files]
-Source: "..\..\release\windows\Markview.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\release\windows\Markview\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

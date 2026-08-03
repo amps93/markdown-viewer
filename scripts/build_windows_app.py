@@ -93,10 +93,10 @@ def find_inno_setup() -> Optional[Path]:
 
 
 def build_executable(paths: dict[str, Path]) -> Path:
-    """PyInstaller로 의존성이 포함된 단일 Windows 실행 파일을 만듭니다.
+    """PyInstaller로 의존성이 포함된 폴더형 Windows 앱을 만듭니다.
 
-    사용자의 PC에 Python이 없어도 실행되도록 Tk와 Python 런타임을
-    하나의 GUI 실행 파일에 묶고 아이콘과 버전 정보를 포함합니다.
+    사용자의 PC에 Python이 없어도 실행되며, one-file 자동 압축 해제를
+    피해서 백신의 휴리스틱 오탐 가능성을 줄이고 시작 속도도 개선합니다.
     """
 
     release = paths["release"]
@@ -112,7 +112,7 @@ def build_executable(paths: dict[str, Path]) -> Path:
             "PyInstaller",
             "--noconfirm",
             "--clean",
-            "--onefile",
+            "--onedir",
             "--windowed",
             "--name",
             "Markview",
@@ -135,10 +135,30 @@ def build_executable(paths: dict[str, Path]) -> Path:
         check=True,
         cwd=paths["root"],
     )
-    executable = release / "Markview.exe"
+    executable = release / "Markview" / "Markview.exe"
     if not executable.exists():
         raise FileNotFoundError(f"Windows 실행 파일 생성 실패: {executable}")
     return executable
+
+
+def package_portable(paths: dict[str, Path], executable: Path) -> Path:
+    """폴더형 Windows 앱을 압축한 휴대용 ZIP 파일을 생성합니다.
+
+    설치 프로그램을 사용하지 않을 때도 전체 런타임 폴더를 빠짐없이
+    내려받아 실행할 수 있도록 Markview 폴더 전체를 ZIP으로 묶습니다.
+    """
+
+    application_dir = executable.parent
+    destination = paths["release"] / "Markview-Windows-Portable.zip"
+    if destination.exists():
+        destination.unlink()
+    archive = shutil.make_archive(
+        str(destination.with_suffix("")),
+        "zip",
+        root_dir=application_dir.parent,
+        base_dir=application_dir.name,
+    )
+    return Path(archive)
 
 
 def build_installer(paths: dict[str, Path], executable: Path) -> Path:
@@ -192,7 +212,9 @@ def main() -> int:
         parser.error("Windows 실행 파일은 Windows 환경에서만 빌드할 수 있습니다.")
 
     executable = build_executable(paths)
+    portable = package_portable(paths, executable)
     print(executable)
+    print(portable)
     if not args.skip_installer:
         build_installer(paths, executable)
         print("Windows installer build completed")
