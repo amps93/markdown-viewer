@@ -433,6 +433,27 @@ private struct NativeVerticalScrollView<Content: View>: NSViewRepresentable {
             self.scrollProgress = scrollProgress
         }
 
+        /// 공유된 상대 위치가 현재 위치와 다르면 미리보기에 적용합니다.
+        /// 편집기에서 스크롤할 때 불필요한 재귀 알림 없이 미리보기를 이동합니다.
+        func applySharedPosition(in scrollView: NSScrollView) {
+            let maximumOffset = max(
+                (scrollView.documentView?.bounds.height ?? 0)
+                    - scrollView.contentView.bounds.height,
+                0
+            )
+            let currentProgress = maximumOffset > 0
+                ? scrollView.contentView.bounds.origin.y / maximumOffset
+                : 0
+            let targetProgress = min(max(scrollProgress.wrappedValue, 0), 1)
+            guard abs(currentProgress - targetProgress) > 0.002 else { return }
+            isRestoringPosition = true
+            scrollView.contentView.scroll(
+                to: NSPoint(x: 0, y: maximumOffset * targetProgress)
+            )
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            isRestoringPosition = false
+        }
+
         /// 미리보기의 실제 스크롤 위치 변화를 감시합니다.
         /// 위치가 움직이는 동안 네이티브 스크롤바가 확실히 표시되게 합니다.
         func observeScrolling(in scrollView: NSScrollView) {
@@ -466,17 +487,7 @@ private struct NativeVerticalScrollView<Content: View>: NSViewRepresentable {
                 guard let self, let scrollView else { return }
                 scrollView.documentView?.layoutSubtreeIfNeeded()
                 scrollView.layoutSubtreeIfNeeded()
-                let maximumOffset = max(
-                    (scrollView.documentView?.bounds.height ?? 0)
-                        - scrollView.contentView.bounds.height,
-                    0
-                )
-                let target = maximumOffset * min(
-                    max(self.scrollProgress.wrappedValue, 0),
-                    1
-                )
-                scrollView.contentView.scroll(to: NSPoint(x: 0, y: target))
-                scrollView.reflectScrolledClipView(scrollView.contentView)
+                self.applySharedPosition(in: scrollView)
                 self.isRestoringPosition = false
             }
         }
@@ -554,6 +565,130 @@ private struct NativeVerticalScrollView<Content: View>: NSViewRepresentable {
         hostingView.invalidateIntrinsicContentSize()
         scrollView.scrollerKnobStyle = knobStyle
         context.coordinator.updateScrollProgress($scrollProgress)
+        context.coordinator.applySharedPosition(in: scrollView)
+    }
+}
+
+private struct EditorScrollBridge: NSViewRepresentable {
+    @Binding var scrollProgress: CGFloat
+
+    final class Coordinator {
+        private var scrollObserver: NSObjectProtocol?
+        private weak var scrollView: NSScrollView?
+        private var scrollProgress: Binding<CGFloat>
+        private var isApplyingPosition = false
+
+        /// 편집기의 상대 스크롤 위치를 공유할 바인딩으로 연결 객체를 만듭니다.
+        /// TextEditor 내부 NSScrollView의 사용자 스크롤과 외부 동기화를 중계합니다.
+        init(scrollProgress: Binding<CGFloat>) {
+            self.scrollProgress = scrollProgress
+        }
+
+        /// SwiftUI가 전달한 최신 상대 위치 바인딩으로 연결 대상을 갱신합니다.
+        /// 보기 상태가 변경된 뒤에도 같은 Coordinator가 올바른 값을 사용하게 합니다.
+        func updateScrollProgress(_ scrollProgress: Binding<CGFloat>) {
+            self.scrollProgress = scrollProgress
+        }
+
+        /// 현재 창에서 NSTextView를 담은 편집기 스크롤뷰를 찾아 감시합니다.
+        /// SwiftUI가 TextEditor를 구성한 다음 호출하면 내부 AppKit 뷰에 연결됩니다.
+        func connect(from markerView: NSView) {
+            guard let contentView = markerView.window?.contentView,
+                  let candidate = findEditorScrollView(in: contentView)
+            else { return }
+            if scrollView !== candidate {
+                if let scrollObserver {
+                    NotificationCenter.default.removeObserver(scrollObserver)
+                }
+                scrollView = candidate
+                candidate.contentView.postsBoundsChangedNotifications = true
+                scrollObserver = NotificationCenter.default.addObserver(
+                    forName: NSView.boundsDidChangeNotification,
+                    object: candidate.contentView,
+                    queue: .main
+                ) { [weak self, weak candidate] _ in
+                    guard let self, let candidate,
+                          !self.isApplyingPosition else { return }
+                    let maximumOffset = max(
+                        (candidate.documentView?.bounds.height ?? 0)
+                            - candidate.contentView.bounds.height,
+                        0
+                    )
+                    guard maximumOffset > 0 else { return }
+                    self.scrollProgress.wrappedValue = min(
+                        max(candidate.contentView.bounds.origin.y / maximumOffset, 0),
+                        1
+                    )
+                }
+            }
+            applySharedPosition()
+        }
+
+        /// 외부에서 바뀐 상대 위치를 편집기 NSScrollView에 적용합니다.
+        /// 미리보기에서 스크롤했을 때 같은 문서 진행률로 편집기를 이동합니다.
+        func applySharedPosition() {
+            guard let scrollView else { return }
+            let maximumOffset = max(
+                (scrollView.documentView?.bounds.height ?? 0)
+                    - scrollView.contentView.bounds.height,
+                0
+            )
+            let currentProgress = maximumOffset > 0
+                ? scrollView.contentView.bounds.origin.y / maximumOffset
+                : 0
+            let targetProgress = min(max(scrollProgress.wrappedValue, 0), 1)
+            guard abs(currentProgress - targetProgress) > 0.002 else { return }
+            isApplyingPosition = true
+            scrollView.contentView.scroll(
+                to: NSPoint(x: 0, y: maximumOffset * targetProgress)
+            )
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            isApplyingPosition = false
+        }
+
+        /// 뷰 계층에서 실제 편집용 NSTextView를 소유한 스크롤뷰를 찾습니다.
+        /// 검색창 같은 NSTextField는 제외하고 TextEditor 내부 뷰만 반환합니다.
+        private func findEditorScrollView(in view: NSView) -> NSScrollView? {
+            if let scrollView = view as? NSScrollView,
+               scrollView.documentView is NSTextView {
+                return scrollView
+            }
+            for subview in view.subviews {
+                if let found = findEditorScrollView(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        /// 편집기 감시 객체가 해제될 때 등록한 알림도 함께 제거합니다.
+        /// 창을 다시 열어도 이전 스크롤 감시가 중복 실행되지 않게 합니다.
+        deinit {
+            if let scrollObserver {
+                NotificationCenter.default.removeObserver(scrollObserver)
+            }
+        }
+    }
+
+    /// TextEditor와 함께 배치할 투명한 AppKit 표식 뷰를 생성합니다.
+    /// 표식 자체는 화면에 그리지 않고 내부 편집기 스크롤뷰 탐색에만 사용합니다.
+    func makeNSView(context: Context) -> NSView {
+        NSView(frame: .zero)
+    }
+
+    /// 최신 바인딩 위치를 편집기 스크롤뷰에 연결하고 적용합니다.
+    /// 미리보기에서 위치가 바뀔 때 SwiftUI 갱신을 통해 양방향 동기화합니다.
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.updateScrollProgress($scrollProgress)
+        DispatchQueue.main.async {
+            context.coordinator.connect(from: nsView)
+        }
+    }
+
+    /// TextEditor 내부 스크롤을 감시할 Coordinator를 생성합니다.
+    /// 하나의 편집기 생명주기 동안 같은 감시 객체를 재사용합니다.
+    func makeCoordinator() -> Coordinator {
+        Coordinator(scrollProgress: $scrollProgress)
     }
 }
 
@@ -828,6 +963,13 @@ final class MarkviewApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         )
         viewMenu.addItem(
             makeMenuItem(
+                title: "스크롤 동기화 전환",
+                action: #selector(toggleScrollSync(_:)),
+                keyEquivalent: ""
+            )
+        )
+        viewMenu.addItem(
+            makeMenuItem(
                 title: "편집기에 포커스",
                 action: #selector(focusEditor(_:)),
                 keyEquivalent: "1"
@@ -917,6 +1059,15 @@ final class MarkviewApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         )
     }
 
+    /// 편집기와 미리보기의 양방향 스크롤 동기화를 전환합니다.
+    /// 보기 메뉴에서 실행하면 현재 작업 화면의 저장된 설정이 바뀝니다.
+    @objc private func toggleScrollSync(_ sender: Any?) {
+        NotificationCenter.default.post(
+            name: .toggleMarkviewScrollSync,
+            object: nil
+        )
+    }
+
     /// 작성 화면을 복원하고 마크다운 편집기에 키보드 포커스를 보냅니다.
     /// Command+1 단축키에서도 동일하게 호출됩니다.
     @objc private func focusEditor(_ sender: Any?) {
@@ -964,12 +1115,16 @@ extension Notification.Name {
     static let findPreviousInMarkview = Notification.Name(
         "findPreviousInMarkview"
     )
+    static let toggleMarkviewScrollSync = Notification.Name(
+        "toggleMarkviewScrollSync"
+    )
 }
 
 struct MarkviewWorkspace: View {
     @ObservedObject var store: MarkdownStore
     @AppStorage("markview.previewTheme") private var nightPreview = false
     @AppStorage("markview.previewOnly") private var previewOnly = false
+    @AppStorage("markview.scrollSync") private var scrollSyncEnabled = true
     @FocusState private var editorFocused: Bool
     @FocusState private var previewSearchFocused: Bool
     @State private var previewBlocks: [MarkdownBlock]
@@ -982,6 +1137,35 @@ struct MarkviewWorkspace: View {
     @State private var activePreviewMatch = 0
     @State private var previewSearchGeneration = 0
     @State private var previewScrollProgress: CGFloat = 0
+    @State private var editorScrollProgress: CGFloat = 0
+
+    /// 편집기 스크롤을 저장하고 동기화가 켜져 있으면 미리보기에 전달합니다.
+    /// 왼쪽에서 시작한 스크롤을 문서 진행률 기준으로 오른쪽과 연결합니다.
+    private var editorScrollBinding: Binding<CGFloat> {
+        Binding(
+            get: { editorScrollProgress },
+            set: { progress in
+                editorScrollProgress = progress
+                if scrollSyncEnabled && !previewOnly {
+                    previewScrollProgress = progress
+                }
+            }
+        )
+    }
+
+    /// 미리보기 스크롤을 저장하고 동기화가 켜져 있으면 편집기에 전달합니다.
+    /// 미리보기 전용 모드에서는 편집기 위치를 바꾸지 않고 읽던 위치만 유지합니다.
+    private var previewScrollBinding: Binding<CGFloat> {
+        Binding(
+            get: { previewScrollProgress },
+            set: { progress in
+                previewScrollProgress = progress
+                if scrollSyncEnabled && !previewOnly {
+                    editorScrollProgress = progress
+                }
+            }
+        )
+    }
 
     /// 현재 문서로 최초 미리보기와 문서 통계를 한 번 생성합니다.
     /// 이후 입력은 짧게 지연해 여러 키 입력을 한 번의 렌더링으로 합칩니다.
@@ -1043,6 +1227,15 @@ struct MarkviewWorkspace: View {
         displayedWordCount = store.text
             .split(whereSeparator: \.isWhitespace)
             .count
+    }
+
+    /// 양방향 스크롤 동기화를 켜거나 끄고 켤 때 현재 편집기 위치를 맞춥니다.
+    /// 툴바와 보기 메뉴가 같은 설정을 사용하며 선택은 다음 실행에도 유지됩니다.
+    private func toggleScrollSynchronization() {
+        scrollSyncEnabled.toggle()
+        if scrollSyncEnabled && !previewOnly {
+            previewScrollProgress = editorScrollProgress
+        }
     }
 
     /// 편집창에 포커스를 준 뒤 macOS 기본 찾기 동작을 실행합니다.
@@ -1146,6 +1339,13 @@ struct MarkviewWorkspace: View {
         }
         .onReceive(
             NotificationCenter.default.publisher(
+                for: .toggleMarkviewScrollSync
+            )
+        ) { _ in
+            toggleScrollSynchronization()
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(
                 for: .showMarkviewFindInterface
             )
         ) { _ in
@@ -1233,6 +1433,17 @@ struct MarkviewWorkspace: View {
                     : "작성 영역을 숨기고 미리보기만 표시"
             )
 
+            Button {
+                toggleScrollSynchronization()
+            } label: {
+                Label(
+                    scrollSyncEnabled ? "동기화 켬" : "동기화 끔",
+                    systemImage: scrollSyncEnabled ? "link" : "link.badge.plus"
+                )
+            }
+            .buttonStyle(MarkviewToolbarButtonStyle())
+            .help("편집기와 미리보기 스크롤 동기화 전환")
+
             Button("열기") {
                 store.showOpenPanel()
             }
@@ -1260,6 +1471,9 @@ struct MarkviewWorkspace: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 18)
                 .focused($editorFocused)
+                .background(
+                    EditorScrollBridge(scrollProgress: editorScrollBinding)
+                )
 
             HStack(spacing: 8) {
                 Circle()
@@ -1306,7 +1520,7 @@ struct MarkviewWorkspace: View {
 
             NativeVerticalScrollView(
                 knobStyle: nightPreview ? .light : .dark,
-                scrollProgress: $previewScrollProgress
+                scrollProgress: previewScrollBinding
             ) {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     ForEach(

@@ -10,8 +10,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-APP_VERSION = "2.2.10"
-BUILD_VERSION = "16"
+APP_VERSION = "2.2.11"
+BUILD_VERSION = "17"
 
 
 def compile_architecture(source: Path, output: Path, architecture: str) -> None:

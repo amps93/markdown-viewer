@@ -46,7 +46,7 @@ from typing import List, Optional, Sequence, Tuple
 
 
 APP_NAME = "마크뷰"
-APP_VERSION = "2.2.10"
+APP_VERSION = "2.2.11"
 
 COLORS = {
     "top": "#112829",
@@ -347,6 +347,8 @@ class MarkviewApp:
         self.preview_theme = "paper"
         self.preview_only = False
         self.preview_scroll_fraction = 0.0
+        self.scroll_sync_enabled = True
+        self.scroll_sync_active = False
         self.render_job: Optional[str] = None
         self.autosave_job: Optional[str] = None
         self.link_counter = 0
@@ -508,6 +510,10 @@ class MarkviewApp:
             accelerator="Ctrl+2",
         )
         view_menu.add_command(
+            label="스크롤 동기화 전환",
+            command=self.toggle_scroll_sync,
+        )
+        view_menu.add_command(
             label="편집기에 포커스",
             command=self.focus_editor,
             accelerator="Ctrl+1",
@@ -626,6 +632,12 @@ class MarkviewApp:
             self.toggle_preview_only,
         )
         self.preview_mode_button.pack(side=LEFT, padx=4)
+        self.scroll_sync_button = self._make_button(
+            actions,
+            "동기화 켬",
+            self.toggle_scroll_sync,
+        )
+        self.scroll_sync_button.pack(side=LEFT, padx=4)
         self._make_button(actions, "새 문서", self.new_document).pack(
             side=LEFT, padx=4
         )
@@ -714,7 +726,7 @@ class MarkviewApp:
 
         editor_frame = Frame(pane, background=COLORS["editor"])
         editor_frame.pack(fill=BOTH, expand=True)
-        editor_scroll = Scrollbar(editor_frame, orient=VERTICAL)
+        self.editor_scroll = Scrollbar(editor_frame, orient=VERTICAL)
         self.editor_xscroll = Scrollbar(editor_frame, orient=HORIZONTAL)
         self.editor = Text(
             editor_frame,
@@ -734,13 +746,13 @@ class MarkviewApp:
             font=self.font_mono,
             spacing1=2,
             spacing3=2,
-            yscrollcommand=editor_scroll.set,
+            yscrollcommand=self._on_editor_scroll,
             xscrollcommand=self.editor_xscroll.set,
             tabs=("2c",),
         )
-        editor_scroll.configure(command=self.editor.yview)
+        self.editor_scroll.configure(command=self.editor.yview)
         self.editor_xscroll.configure(command=self.editor.xview)
-        editor_scroll.pack(side=RIGHT, fill="y")
+        self.editor_scroll.pack(side=RIGHT, fill="y")
         self.editor.pack(side=LEFT, fill=BOTH, expand=True)
         self.editor.bind("<<Modified>>", self._on_editor_modified)
         self.editor.bind("<Tab>", self._insert_spaces)
@@ -810,7 +822,7 @@ class MarkviewApp:
         preview_frame = Frame(pane, background=COLORS["paper"])
         self.preview_frame = preview_frame
         preview_frame.pack(fill=BOTH, expand=True)
-        preview_scroll = Scrollbar(preview_frame, orient=VERTICAL)
+        self.preview_scroll = Scrollbar(preview_frame, orient=VERTICAL)
         self.preview = Text(
             preview_frame,
             wrap=WORD,
@@ -826,10 +838,10 @@ class MarkviewApp:
             spacing1=2,
             spacing3=8,
             cursor="arrow",
-            yscrollcommand=preview_scroll.set,
+            yscrollcommand=self._on_preview_scroll,
         )
-        preview_scroll.configure(command=self.preview.yview)
-        preview_scroll.pack(side=RIGHT, fill="y")
+        self.preview_scroll.configure(command=self.preview.yview)
+        self.preview_scroll.pack(side=RIGHT, fill="y")
         self.preview.pack(side=LEFT, fill=BOTH, expand=True)
 
         self.preview_footer = Frame(
@@ -975,6 +987,49 @@ class MarkviewApp:
             background=COLORS["coral"],
             foreground="#ffffff",
         )
+
+    def _on_editor_scroll(self, first: str, last: str) -> None:
+        """편집기 스크롤바를 갱신하고 미리보기를 같은 진행률로 이동합니다.
+
+        동기화가 켜진 분할 화면에서만 반대쪽을 움직이며 프로그램이 만든
+        스크롤 알림은 다시 전달하지 않아 양방향 반복을 방지합니다.
+        """
+
+        self.editor_scroll.set(first, last)
+        if (
+            not self.scroll_sync_enabled
+            or self.preview_only
+            or self.scroll_sync_active
+        ):
+            return
+        self.scroll_sync_active = True
+        try:
+            fraction = float(first)
+            self.preview_scroll_fraction = fraction
+            self.preview.yview_moveto(fraction)
+        finally:
+            self.scroll_sync_active = False
+
+    def _on_preview_scroll(self, first: str, last: str) -> None:
+        """미리보기 스크롤바를 갱신하고 편집기를 같은 진행률로 이동합니다.
+
+        사용자가 오른쪽 미리보기를 움직여도 왼쪽 편집기가 따라오며,
+        미리보기 전용 모드에서는 독립적인 읽기 위치만 기록합니다.
+        """
+
+        self.preview_scroll.set(first, last)
+        self.preview_scroll_fraction = float(first)
+        if (
+            not self.scroll_sync_enabled
+            or self.preview_only
+            or self.scroll_sync_active
+        ):
+            return
+        self.scroll_sync_active = True
+        try:
+            self.editor.yview_moveto(float(first))
+        finally:
+            self.scroll_sync_active = False
 
     def _bind_shortcuts(self) -> None:
         """편집 작업에 필요한 키보드 단축키를 창 전체에 연결합니다.
@@ -1584,6 +1639,7 @@ class MarkviewApp:
 
         self.render_job = None
         self._capture_preview_scroll()
+        self.scroll_sync_active = True
         markdown = self.editor.get("1.0", "end-1c")
         blocks = parse_blocks(markdown)
         self.link_counter = 0
@@ -1656,6 +1712,7 @@ class MarkviewApp:
         fraction = min(max(self.preview_scroll_fraction, 0.0), 1.0)
         self.preview.update_idletasks()
         self.preview.yview_moveto(fraction)
+        self.scroll_sync_active = False
 
     def _write_session(self) -> None:
         """현재 문서를 앱의 자동 저장 세션 파일에 기록합니다.
@@ -1671,6 +1728,7 @@ class MarkviewApp:
             "file": str(self.current_file) if self.current_file else None,
             "theme": self.preview_theme,
             "preview_only": self.preview_only,
+            "scroll_sync": self.scroll_sync_enabled,
         }
         try:
             self.autosave_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1698,6 +1756,8 @@ class MarkviewApp:
                     self._apply_preview_theme()
                 if payload.get("preview_only") is True:
                     self.preview_only = True
+                if payload.get("scroll_sync") is False:
+                    self.scroll_sync_enabled = False
         except (OSError, ValueError, TypeError):
             markdown = SAMPLE_MARKDOWN
 
@@ -1707,6 +1767,9 @@ class MarkviewApp:
         self.dirty = False
         self.save_state_var.set("✓ 자동 저장됨")
         self._update_window_title()
+        self.scroll_sync_button.configure(
+            text="동기화 켬" if self.scroll_sync_enabled else "동기화 끔"
+        )
         self._apply_preview_mode()
 
     def _confirm_replace(self) -> bool:
@@ -1868,6 +1931,22 @@ class MarkviewApp:
 
         self.preview_only = not self.preview_only
         self._apply_preview_mode()
+        self._schedule_autosave()
+
+    def toggle_scroll_sync(self) -> None:
+        """편집기와 미리보기의 양방향 스크롤 동기화를 전환합니다.
+
+        기본값은 켜짐이며 다시 켤 때는 편집기의 현재 문서 진행률을
+        미리보기에 즉시 적용하고 선택 상태를 자동 저장합니다.
+        """
+
+        self.scroll_sync_enabled = not self.scroll_sync_enabled
+        self.scroll_sync_button.configure(
+            text="동기화 켬" if self.scroll_sync_enabled else "동기화 끔"
+        )
+        if self.scroll_sync_enabled and not self.preview_only:
+            self.preview_scroll_fraction = self.editor.yview()[0]
+            self.root.after_idle(self._restore_preview_scroll)
         self._schedule_autosave()
 
     def _apply_preview_mode(self) -> None:

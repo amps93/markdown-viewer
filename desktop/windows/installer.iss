@@ -1,5 +1,5 @@
 ﻿#define MyAppName "마크뷰"
-#define MyAppVersion "2.2.10"
+#define MyAppVersion "2.2.11"
 #define MyAppPublisher "Markview"
 #define MyAppExeName "Markview.exe"
 
