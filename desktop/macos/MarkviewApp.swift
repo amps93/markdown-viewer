@@ -414,9 +414,24 @@ private struct SearchMatchAnchor: NSViewRepresentable {
 private struct NativeVerticalScrollView<Content: View>: NSViewRepresentable {
     let content: Content
     let knobStyle: NSScroller.KnobStyle
+    @Binding var scrollProgress: CGFloat
 
     final class Coordinator {
         private var scrollObserver: NSObjectProtocol?
+        private var scrollProgress: Binding<CGFloat>
+        private var isRestoringPosition = false
+
+        /// 미리보기의 상대 스크롤 위치를 공유할 바인딩으로 감시 객체를 만듭니다.
+        /// 화면 모드가 바뀌어 스크롤뷰가 다시 생성돼도 같은 위치를 복원할 때 사용합니다.
+        init(scrollProgress: Binding<CGFloat>) {
+            self.scrollProgress = scrollProgress
+        }
+
+        /// SwiftUI 상태 갱신 시 최신 상대 스크롤 위치 바인딩을 연결합니다.
+        /// 기존 NSScrollView를 유지하면서도 이후 스크롤 값을 올바른 상태에 기록합니다.
+        func updateScrollProgress(_ scrollProgress: Binding<CGFloat>) {
+            self.scrollProgress = scrollProgress
+        }
 
         /// 미리보기의 실제 스크롤 위치 변화를 감시합니다.
         /// 위치가 움직이는 동안 네이티브 스크롤바가 확실히 표시되게 합니다.
@@ -426,8 +441,43 @@ private struct NativeVerticalScrollView<Content: View>: NSViewRepresentable {
                 forName: NSView.boundsDidChangeNotification,
                 object: scrollView.contentView,
                 queue: .main
-            ) { [weak scrollView] _ in
-                scrollView?.flashScrollers()
+            ) { [weak self, weak scrollView] _ in
+                guard let self, let scrollView else { return }
+                scrollView.flashScrollers()
+                guard !self.isRestoringPosition else { return }
+                let maximumOffset = max(
+                    (scrollView.documentView?.bounds.height ?? 0)
+                        - scrollView.contentView.bounds.height,
+                    0
+                )
+                guard maximumOffset > 0 else { return }
+                self.scrollProgress.wrappedValue = min(
+                    max(scrollView.contentView.bounds.origin.y / maximumOffset, 0),
+                    1
+                )
+            }
+        }
+
+        /// 새로 생성된 미리보기를 저장된 문서 상대 위치로 이동합니다.
+        /// 레이아웃이 끝난 다음 호출해 분할 보기와 전체 보기의 높이 차이도 반영합니다.
+        func restoreScrolling(in scrollView: NSScrollView) {
+            isRestoringPosition = true
+            DispatchQueue.main.async { [weak self, weak scrollView] in
+                guard let self, let scrollView else { return }
+                scrollView.documentView?.layoutSubtreeIfNeeded()
+                scrollView.layoutSubtreeIfNeeded()
+                let maximumOffset = max(
+                    (scrollView.documentView?.bounds.height ?? 0)
+                        - scrollView.contentView.bounds.height,
+                    0
+                )
+                let target = maximumOffset * min(
+                    max(self.scrollProgress.wrappedValue, 0),
+                    1
+                )
+                scrollView.contentView.scroll(to: NSPoint(x: 0, y: target))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+                self.isRestoringPosition = false
             }
         }
 
@@ -444,16 +494,18 @@ private struct NativeVerticalScrollView<Content: View>: NSViewRepresentable {
     /// 호출부에서는 일반 SwiftUI 뷰를 클로저로 전달하면 됩니다.
     init(
         knobStyle: NSScroller.KnobStyle,
+        scrollProgress: Binding<CGFloat>,
         @ViewBuilder content: () -> Content
     ) {
         self.knobStyle = knobStyle
+        self._scrollProgress = scrollProgress
         self.content = content()
     }
 
     /// 네이티브 스크롤 위치 변화를 연결할 Coordinator를 생성합니다.
     /// NSScrollView가 유지되는 동안 하나의 감시 객체를 재사용합니다.
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(scrollProgress: $scrollProgress)
     }
 
     /// 편집창과 같은 AppKit 오버레이 스크롤바를 가진 NSScrollView를 생성합니다.
@@ -488,6 +540,7 @@ private struct NativeVerticalScrollView<Content: View>: NSViewRepresentable {
             ),
         ])
         context.coordinator.observeScrolling(in: scrollView)
+        context.coordinator.restoreScrolling(in: scrollView)
         return scrollView
     }
 
@@ -500,6 +553,7 @@ private struct NativeVerticalScrollView<Content: View>: NSViewRepresentable {
         hostingView.rootView = content
         hostingView.invalidateIntrinsicContentSize()
         scrollView.scrollerKnobStyle = knobStyle
+        context.coordinator.updateScrollProgress($scrollProgress)
     }
 }
 
@@ -927,6 +981,7 @@ struct MarkviewWorkspace: View {
     @State private var renderedPreviewSearchQuery = ""
     @State private var activePreviewMatch = 0
     @State private var previewSearchGeneration = 0
+    @State private var previewScrollProgress: CGFloat = 0
 
     /// 현재 문서로 최초 미리보기와 문서 통계를 한 번 생성합니다.
     /// 이후 입력은 짧게 지연해 여러 키 입력을 한 번의 렌더링으로 합칩니다.
@@ -1250,7 +1305,8 @@ struct MarkviewWorkspace: View {
             }
 
             NativeVerticalScrollView(
-                knobStyle: nightPreview ? .light : .dark
+                knobStyle: nightPreview ? .light : .dark,
+                scrollProgress: $previewScrollProgress
             ) {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     ForEach(

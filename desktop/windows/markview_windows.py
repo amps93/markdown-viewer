@@ -46,7 +46,7 @@ from typing import List, Optional, Sequence, Tuple
 
 
 APP_NAME = "마크뷰"
-APP_VERSION = "2.2.9"
+APP_VERSION = "2.2.10"
 
 COLORS = {
     "top": "#112829",
@@ -346,6 +346,7 @@ class MarkviewApp:
         self.dirty = False
         self.preview_theme = "paper"
         self.preview_only = False
+        self.preview_scroll_fraction = 0.0
         self.render_job: Optional[str] = None
         self.autosave_job: Optional[str] = None
         self.link_counter = 0
@@ -1582,6 +1583,7 @@ class MarkviewApp:
         """
 
         self.render_job = None
+        self._capture_preview_scroll()
         markdown = self.editor.get("1.0", "end-1c")
         blocks = parse_blocks(markdown)
         self.link_counter = 0
@@ -1630,6 +1632,30 @@ class MarkviewApp:
         characters, words, reading_minutes = document_stats(markdown)
         self.stats_var.set(f"{characters:,}자  ·  {words:,}단어")
         self.reading_var.set(f"읽는 시간 약 {reading_minutes}분")
+        self.root.after_idle(self._restore_preview_scroll)
+
+    def _capture_preview_scroll(self) -> None:
+        """현재 미리보기의 상대 스크롤 위치를 저장합니다.
+
+        문서 재렌더링이나 화면 모드 전환 전에 호출하면 콘텐츠 높이가
+        달라지더라도 읽던 지점에 가까운 위치를 다시 찾을 수 있습니다.
+        """
+
+        try:
+            self.preview_scroll_fraction = self.preview.yview()[0]
+        except (AttributeError, TclError):
+            self.preview_scroll_fraction = 0.0
+
+    def _restore_preview_scroll(self) -> None:
+        """저장된 상대 위치로 미리보기 스크롤을 복원합니다.
+
+        Tk가 변경된 레이아웃을 계산한 뒤 예약 호출해 분할 보기와
+        미리보기 전용 보기 사이의 폭 및 줄바꿈 차이를 반영합니다.
+        """
+
+        fraction = min(max(self.preview_scroll_fraction, 0.0), 1.0)
+        self.preview.update_idletasks()
+        self.preview.yview_moveto(fraction)
 
     def _write_session(self) -> None:
         """현재 문서를 앱의 자동 저장 세션 파일에 기록합니다.
@@ -1851,6 +1877,7 @@ class MarkviewApp:
         Windows Tk의 PanedWindow에서도 항상 올바른 좌우 배치를 유지합니다.
         """
 
+        self._capture_preview_scroll()
         pane_names = {str(name) for name in self.workspace.panes()}
         editor_name = str(self.editor_pane)
         preview_name = str(self.preview_pane)
@@ -1859,6 +1886,7 @@ class MarkviewApp:
             if editor_name in pane_names:
                 self.workspace.forget(self.editor_pane)
             self.preview_mode_button.configure(text="작성 보기")
+            self.root.after_idle(self._restore_preview_scroll)
             return
 
         if editor_name not in pane_names:
@@ -1875,6 +1903,7 @@ class MarkviewApp:
                 stretch="always",
             )
         self.preview_mode_button.configure(text="미리보기만")
+        self.root.after_idle(self._restore_preview_scroll)
 
     def _apply_preview_theme(self) -> None:
         """현재 테마 색상을 미리보기의 모든 화면 요소에 적용합니다."""
